@@ -21,6 +21,7 @@ from ..errors import (
     DDBInternalError,
     DDBMissingError,
     DDBRuleStatusError,
+    DDBTransactionConflictError,
     DDBVersionConflictError,
 )
 from ..types import (
@@ -223,7 +224,6 @@ class RuleMixin:
             },
         }, cursor=cursor, limit=limit)
 
-    @retry_on_transaction_conflict()
     def create_rule(self, *, ledger_id, name, rrule, start_date, lines,
                     creator, end_date=None, count=None, payee=None,
                     memo=None, tags=None, today=None,
@@ -291,12 +291,21 @@ class RuleMixin:
             next_date=first.isoformat() if first else None,
             creator=creator)
 
-        account_ids = sorted(accounts)
+        self._put_rule(rule, sorted(accounts))
+        return self._catch_up(rule, creator=creator, today=today,
+                              limit=catch_up_limit)
+
+    @retry_on_transaction_conflict()
+    def _put_rule(self, rule, account_ids):
+        """Put a new Rule, condition-checking its template Accounts are OPEN.
+
+        Only this write is retried on contention, never create_rule as a
+        whole: a retry that wrapped the catch-up too would put a second Rule.
+        """
         items = [{"Put": self.put_entry(rule)}]
         for account_id in account_ids:
             items.append({"ConditionCheck": self.condition_check_entry(
-                PK=self.ledger_pk(ledger_id),
-                SK=self.account_sk(account_id),
+                PK=rule.PK, SK=self.account_sk(account_id),
                 conditions=["#status = :open"],
                 values={":open": AccountStatus.OPEN})})
 
@@ -305,9 +314,6 @@ class RuleMixin:
         except ConditionFailed as exc:
             self._raise_for_account_failure(exc.failed, account_ids, 1)
             raise DDBInternalError("Rule id collision") from exc
-
-        return self._catch_up(rule, creator=creator, today=today,
-                              limit=catch_up_limit)
 
     @retry_on_transaction_conflict()
     def rename_rule(self, *, ledger_id, rule_id, name, version=None):
@@ -483,6 +489,15 @@ class RuleMixin:
                 result.rule = self._get_rule(rule.ledger_id, rule.rule_id,
                                              consistent=True)
                 continue
+            except DDBTransactionConflictError:
+                # Contention outlasted the retries. Nothing was written for
+                # this occurrence, so stop here; the daily job (or the next
+                # call) picks up from next_date.
+                self.logger.warning("Contention catching up rule",
+                                    ledger_id=rule.ledger_id,
+                                    rule_id=rule.rule_id)
+                result.more_due = True
+                break
             except _OccurrenceFailed as exc:
                 result.error = str(exc)
                 result.rule = self._fail_rule(rule, str(exc))
