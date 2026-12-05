@@ -24,6 +24,7 @@ classifiers = [
 dependencies = [
     "boto3~=1.43.40",
     "msgspec~=0.21.1",
+    "python-dateutil~=2.9.0",
 ]
 
 [project.urls]
