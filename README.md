@@ -18,9 +18,9 @@ the Lambda functions in
 import boto3
 from aws_lambda_powertools import Logger
 
-from denas_base.manager import BaseDENAS
+from denas_base.manager import DENASBase
 
-denas = BaseDENAS(dynamodb_client=boto3.client("dynamodb"),
+denas = DENASBase(dynamodb_client=boto3.client("dynamodb"),
                   table_name="denas", logger=Logger())
 
 denas.create_ledger(ledger_id="home", name="Home", description="",

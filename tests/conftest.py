@@ -11,8 +11,7 @@ writes. put_raw is the deliberate exception, for states the API can't
 produce.
 
 The table mirrors what denas-services deploys: PK/SK, and two sparse GSIs
-whose INCLUDE projection leaves out a Transaction's history
-(const.INDEX_PROJECTED_ATTRS).
+that project ALL attributes.
 """
 
 from types import SimpleNamespace
@@ -23,8 +22,7 @@ from aws_lambda_powertools import Logger
 from botocore.exceptions import ClientError
 from moto import mock_aws
 
-from denas_base.const import INDEX_PROJECTED_ATTRS
-from denas_base.manager import BaseDENAS
+from denas_base.manager import DENASBase
 
 
 @pytest.fixture
@@ -62,8 +60,7 @@ def _gsi(name):
             {"AttributeName": f"{name}PK", "KeyType": "HASH"},
             {"AttributeName": f"{name}SK", "KeyType": "RANGE"},
         ],
-        "Projection": {"ProjectionType": "INCLUDE",
-                       "NonKeyAttributes": list(INDEX_PROJECTED_ATTRS)},
+        "Projection": {"ProjectionType": "ALL"},
     }
 
 
@@ -94,7 +91,7 @@ def logger():
 
 @pytest.fixture
 def mgr(ctv, dynamodb_client, logger):
-    yield BaseDENAS(dynamodb_client=dynamodb_client,
+    yield DENASBase(dynamodb_client=dynamodb_client,
                     table_name=ctv.table_name, logger=logger)
 
 

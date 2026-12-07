@@ -399,7 +399,7 @@ class TransactionMixin:
             high = (f"TXNDATE#{parse_date(end_date, what='end_date')}"
                     "#~")
 
-        return self.run_query({
+        txns, next_cursor = self.run_query({
             "IndexName": index,
             "KeyConditionExpression": "#pk = :pk AND #sk BETWEEN :low AND "
                                       ":high",
@@ -411,6 +411,10 @@ class TransactionMixin:
             },
             "ScanIndexForward": not newest_first,
         }, cursor=cursor, limit=limit)
+        # The indexes project ALL attributes; listings leave history out.
+        for txn in txns:
+            txn.history = None
+        return txns, next_cursor
 
     # ------------------------------------------------------------------
     # Edit and delete

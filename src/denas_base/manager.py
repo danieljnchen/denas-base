@@ -24,7 +24,7 @@ from .types import CLASS_MAP
 from .util import decode_pagination_cursor, encode_pagination_cursor, isotime
 
 
-class BaseDENAS(LedgerMixin, AccountMixin, TransactionMixin, RuleMixin):
+class DENASBase(LedgerMixin, AccountMixin, TransactionMixin, RuleMixin):
     """The DENAS data layer: every read and write of a DENAS table.
 
     Conventions shared by every mixin:

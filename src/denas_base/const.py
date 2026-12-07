@@ -92,20 +92,3 @@ ACCOUNT_SK_PREFIX = "200#ACCOUNT#"
 ACCOUNT_NAME_SK_PREFIX = "300#ACCOUNTNAME#"
 RULE_SK_PREFIX = "400#RULE#"
 TXN_SK_PREFIX = "500#TXN#"
-
-# The attributes GSI1 and GSI2 project besides their keys. The indexes
-# deliberately do not project a Transaction's history, which is the bulk of
-# its row; see Transaction. denas-services defines the indexes with an
-# INCLUDE projection of exactly these. A row read from an index therefore
-# comes back without history, which Transaction allows.
-INDEX_PROJECTED_ATTRS = (
-    "type", "type_version", "created_at", "updated_at", "version", "creator",
-    # Ledger
-    "ledger_id", "name", "description", "currency", "decimals",
-    # RecurringRule
-    "rule_id", "rrule", "start_date", "end_date", "count", "template",
-    "status", "next_date", "last_error",
-    # Transaction
-    "txn_id", "txn_date", "lines", "payee", "memo", "tags", "source",
-    "needs_review",
-)

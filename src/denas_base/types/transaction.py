@@ -70,9 +70,9 @@ class Transaction(BaseObject):
     Transaction carries neither, so it drops out of both.
 
     history is gzipped JSON (see HistoryEntry), stored binary on the row and
-    left compressed in dumps; history_entries() decodes it. The indexes don't
-    project it (const.INDEX_PROJECTED_ATTRS), so a Transaction read from a
-    listing has history None. DynamoDB's 400 KB item cap means a Transaction
+    left compressed in dumps; history_entries() decodes it. The indexes
+    project every attribute, but listings drop history, so a Transaction
+    read from a listing has history None. DynamoDB's 400 KB item cap means a Transaction
     edited thousands of times would be refused; that is accepted.
     """
     KEY_ATTRS: ClassVar[MappingProxyType] = MappingProxyType({
