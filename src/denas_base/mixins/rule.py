@@ -82,9 +82,18 @@ class Schedule:
                     if key in {"DTSTART", "UNTIL", "COUNT"}
                     else f"rrule part {key} isn't allowed")
             parts[key] = value
+        # dateutil reads whitespace-separated text as several lines (an
+        # rruleset), not one RRULE.
+        if any(c.isspace() for c in body):
+            raise DDBArgsError(f"Invalid rrule: {rrule!r}")
         if parts.get("FREQ", "").upper() not in _ALLOWED_FREQS:
             raise DDBArgsError(
                 f"rrule FREQ must be one of {sorted(_ALLOWED_FREQS)}")
+        # dateutil accepts INTERVAL=0, which never advances (after() never
+        # returns), and negative intervals, which fail later in first().
+        interval = parts.get("INTERVAL", "1")
+        if not interval.isdecimal() or int(interval) < 1:
+            raise DDBArgsError("rrule INTERVAL must be a positive integer")
 
         if end_date is not None and count is not None:
             raise DDBArgsError("A rule has an end_date or a count, not both")

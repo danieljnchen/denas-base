@@ -990,9 +990,6 @@ class TestRruleEdges:
         with pytest.raises(DDBArgsError):
             Schedule(**kw)
 
-    @pytest.mark.xfail(strict=True, reason="BUG: whitespace in the rrule "
-                       "makes dateutil return an rruleset, whose missing "
-                       ".replace escapes as AttributeError, not DDBArgsError")
     @pytest.mark.parametrize("rr", [
         "FREQ=DAILY;BYDAY=MO EXDATE:20260105",
         "FREQ=DAILY;INTERVAL=1 RRULE:FREQ=WEEKLY"])
@@ -1000,18 +997,12 @@ class TestRruleEdges:
         with pytest.raises(DDBArgsError):
             Schedule(rrule=rr, start_date="2026-01-01")
 
-    @pytest.mark.xfail(strict=True, reason="BUG: INTERVAL=-1 passes "
-                       "validation and then raises a bare ValueError from "
-                       "dateutil inside first()/create_rule")
     @pytest.mark.parametrize("rr", ["FREQ=DAILY;INTERVAL=-1",
                                     "FREQ=MONTHLY;INTERVAL=-2"])
     def test_negative_interval(self, mgr, L, books, rr):
         with pytest.raises(DDBArgsError):
             rule(mgr, L, rrule=rr)
 
-    @pytest.mark.xfail(strict=True, reason="BUG: INTERVAL=0 is accepted and "
-                       "dateutil's after() never returns: create_rule hangs "
-                       "(Lambda timeout / DoS)")
     def test_zero_interval_does_not_hang(self):
         import signal
 
