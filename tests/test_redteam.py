@@ -3,8 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 """Red-team tests: adversarial inputs, stale reads, contention and boundary
-values. Tests marked xfail(strict=True) document confirmed bugs: they assert
-the correct behaviour and fail today."""
+values."""
 
 import datetime as dt
 import random
@@ -20,6 +19,7 @@ from denas_base.errors import (
     DDBAccountNotEmptyError,
     DDBAccountStatusError,
     DDBArgsError,
+    DDBCorruptedError,
     DDBError,
     DDBExistsError,
     DDBInternalError,
@@ -816,10 +816,6 @@ class TestAccountRulesStale:
             mgr.move_account(ledger_id=L, account=x.account_id,
                              new_parent=parent, creator="rt")
 
-    @pytest.mark.xfail(strict=True, reason="BUG: moves only bound the moved "
-                       "Account's own depth, so subtrees can be stacked past "
-                       "2*MAX_ACCOUNT_DEPTH; account_ancestors then raises "
-                       "DDBCorruptedError, even after a committed rename")
     def test_stacked_moves_keep_tree_readable(self, mgr, L, ledger):
         def chain(prefix, n):
             ids, parent = [], "Assets"
@@ -831,21 +827,38 @@ class TestAccountRulesStale:
             return ids
 
         a = chain("a", 31)   # a30 at depth 32
-        b = chain("b", 31)
+        b = chain("b", 30)   # b29 at depth 31: 29 levels below b0
         f = chain("f", 30)   # f29 at depth 31
-        mgr.move_account(ledger_id=L, account=b[0], new_parent=a[29],
+        # A move counts the moved subtree's height, so subtrees can't be
+        # stacked past MAX_ACCOUNT_DEPTH.
+        with pytest.raises(DDBAccountMoveError):
+            mgr.move_account(ledger_id=L, account=b[0], new_parent=a[1],
+                             creator="rt")
+        with pytest.raises(DDBAccountMoveError):
+            mgr.move_account(ledger_id=L, account=a[0], new_parent=f[29],
+                             creator="rt")
+        # Exactly at the limit is fine: b29 ends up MAX_ACCOUNT_DEPTH deep.
+        mgr.move_account(ledger_id=L, account=b[0], new_parent=a[0],
                          creator="rt")
-        mgr.move_account(ledger_id=L, account=a[0], new_parent=f[29],
-                         creator="rt")
-        # b30 now sits 92 deep. get_account copes (its own limit is 128),
-        # but anything that walks ancestors raises DDBCorruptedError -
-        # including the re-read AFTER a committed rename, so the caller sees
-        # an error for a write that succeeded.
-        try:
-            mgr.rename_account(ledger_id=L, account=b[30], name="zz",
-                               creator="rt")
-        finally:
-            assert mgr.get_account_row(L, b[30]).name == "zz"
+        got = mgr.rename_account(ledger_id=L, account=b[29], name="zz",
+                                 creator="rt")
+        assert len(got.path.split(":")) == MAX_ACCOUNT_DEPTH
+        assert got.path.endswith(":b28:zz")
+        check_invariants(mgr, L)
+
+    def test_committed_write_never_reports_a_bad_tree(self, mgr, L, ledger,
+                                                      monkeypatch):
+        acct = mgr.create_account(ledger_id=L, parent="Assets", name="x",
+                                  creator="rt")
+
+        def corrupted(*_, **__):
+            raise DDBCorruptedError("Account tree loops")
+
+        monkeypatch.setattr(mgr, "account_ancestors", corrupted)
+        got = mgr.rename_account(ledger_id=L, account=acct.account_id,
+                                 name="y", creator="rt")
+        assert got.name == "y" and got.path is None
+        assert mgr.get_account_row(L, acct.account_id).name == "y"
 
 
 # ----------------------------------------------------------------------

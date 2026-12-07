@@ -157,9 +157,18 @@ class AccountMixin:
         return account
 
     def _reread_account(self, ledger_id, account_id):
-        """The Account as just written, with its path."""
+        """The Account as just written, with its path.
+
+        The write has already committed, so a path that can't be built is
+        logged and left None rather than raised.
+        """
         account = self.get_account_row(ledger_id, account_id, consistent=True)
-        return self._with_path(ledger_id, account)
+        try:
+            return self._with_path(ledger_id, account)
+        except DDBCorruptedError:
+            self.logger.exception("Can't build the path of a written account",
+                                  ledger_id=ledger_id, account_id=account_id)
+            return account
 
     def list_accounts(self, *, ledger_id, include_deleted=False):
         """Every Account in a Ledger, each with its path and total.
@@ -207,8 +216,9 @@ class AccountMixin:
         _fill_paths_and_totals(rows)
         return rows[account_id]
 
-    def _account_rows(self, ledger_id):
+    def _account_rows(self, ledger_id, *, consistent=False):
         items = self.query_all({
+            "ConsistentRead": consistent,
             "KeyConditionExpression": "#pk = :pk AND begins_with(#sk, :sk)",
             "ExpressionAttributeNames": {"#pk": "PK", "#sk": "SK"},
             "ExpressionAttributeValues": {
@@ -493,16 +503,16 @@ class AccountMixin:
         """Move an Account (and its subtree) under a new parent.
 
         Rules: same top-level type only; the new parent must be OPEN; not
-        under itself or one of its descendants; the result at most
-        MAX_ACCOUNT_DEPTH deep (descendants may end up deeper; a later move
-        or create under them is then refused).
+        under itself or one of its descendants; the result, including its
+        deepest descendant, at most MAX_ACCOUNT_DEPTH deep.
 
         DENAS reads the new parent's ancestor chain with ConsistentRead and
         refuses the move if the Account is in it. That read alone can't stop
         two crossing moves (A under B while B goes under A) from forming a
         loop, so the write also condition-checks that each ancestor's
         parent_id is still what was read: of two crossing moves, the second
-        to commit fails and re-reads.
+        to commit fails and re-reads. The subtree's height comes from a
+        consistent read of the Ledger's Accounts.
 
         One DynamoDB transaction: the Account (fenced on its version), the
         new marker and the old one's delete, both parents' counters, and the
@@ -542,7 +552,13 @@ class AccountMixin:
             if new_parent_row.account_type != acct.account_type:
                 raise DDBAccountMoveError(
                     "An account can only move within its top-level account")
-            if len(chain) + 1 > MAX_ACCOUNT_DEPTH:
+            # A create or move racing this one below it isn't seen here, so
+            # racing writes can together go past the limit; account_ancestors
+            # allows for twice it.
+            height = _subtree_height(
+                self._account_rows(ledger_id, consistent=True),
+                acct.account_id)
+            if len(chain) + 1 + height > MAX_ACCOUNT_DEPTH:
                 raise DDBAccountMoveError(
                     f"Accounts may be at most {MAX_ACCOUNT_DEPTH} levels deep")
             if new_parent_row.status != AccountStatus.OPEN:
@@ -761,6 +777,25 @@ def _refuse_top_level(account, verb):
 def _refuse_deleted(account):
     if account.status == AccountStatus.DELETED:
         raise DDBAccountStatusError("Account is DELETED")
+
+
+def _subtree_height(rows, account_id):
+    """Levels below account_id among rows (id -> Account), not counting
+    DELETED Accounts; 0 for a leaf."""
+    children = {}
+    for account in rows.values():
+        if account.status != AccountStatus.DELETED:
+            children.setdefault(account.parent_id, []).append(
+                account.account_id)
+
+    height, level, seen = 0, [account_id], {account_id}
+    while True:
+        level = [child for parent in level
+                 for child in children.get(parent, []) if child not in seen]
+        if not level:
+            return height
+        seen.update(level)
+        height += 1
 
 
 def _fill_paths_and_totals(rows):
