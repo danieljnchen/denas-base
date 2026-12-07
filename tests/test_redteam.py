@@ -1124,10 +1124,6 @@ class TestRuleCatchUp:
         assert t.needs_review and t.source == "RECURRING"
         assert t.rule_id == r.rule.rule_id
 
-    @pytest.mark.xfail(strict=True, reason="BUG: lasting contention on one "
-                       "Rule's occurrence returns more_due, which "
-                       "run_due_rules treats as 'stop the whole job', so "
-                       "every later Rule waits for the next daily run")
     def test_contention_on_one_rule_does_not_stop_the_job(
             self, mgr, L, books, monkeypatch):
         first = rule(mgr, L, rrule="FREQ=DAILY").rule
@@ -1147,7 +1143,9 @@ class TestRuleCatchUp:
 
         monkeypatch.setattr(mgr.dynamodb_client, "transact_write_items",
                             contend)
-        mgr.run_due_rules(today=D(2026, 1, 1))
+        run = mgr.run_due_rules(today=D(2026, 1, 1))
+        assert run.errored_rule_ids == [first.rule_id]
+        assert not run.stopped_early
         g = mgr.get_rule(ledger_id=L, rule_id=second.rule_id)
         assert g.next_date == "2026-01-02"
 

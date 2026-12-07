@@ -146,12 +146,15 @@ class CatchUpResult(msgspec.Struct, kw_only=True):
     afterwards. error is set when an occurrence couldn't be created and the
     Rule went FAILED. more_due is True when it stopped at its limit (or was
     told to stop) with occurrences still due; the daily job finishes those.
+    contended is True when it stopped because contention on the Rule
+    outlasted the retries; more_due is then True too.
     """
 
     rule: RecurringRule
     txn_ids: list[str] = msgspec.field(default_factory=list)
     error: str | None = None
     more_due: bool = False
+    contended: bool = False
 
 
 class RunDueResult(msgspec.Struct, kw_only=True):
@@ -506,6 +509,7 @@ class RuleMixin:
                                     ledger_id=rule.ledger_id,
                                     rule_id=rule.rule_id)
                 result.more_due = True
+                result.contended = True
                 break
             except _OccurrenceFailed as exc:
                 result.error = str(exc)
@@ -598,7 +602,8 @@ class RuleMixin:
         just ended or advanced may show up; the occurrence write re-checks
         both.
 
-        One Rule's error is logged and doesn't stop the others.
+        One Rule's error, or lasting contention on it, is logged and doesn't
+        stop the others.
 
         Returns:
             RunDueResult
@@ -641,7 +646,10 @@ class RuleMixin:
                 result.txns_created += len(caught.txn_ids)
                 if caught.error is not None:
                     result.failed_rule_ids.append(rule.rule_id)
-                if caught.more_due:
+                if caught.contended:
+                    # Left due for the next run; the other Rules go on.
+                    result.errored_rule_ids.append(rule.rule_id)
+                elif caught.more_due:
                     result.stopped_early = True
                     return result
             if cursor is None:
