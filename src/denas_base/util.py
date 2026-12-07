@@ -317,6 +317,12 @@ def validate_tags(tags):
         _check_text(tag, what="Tag", max_len=MAX_TAG_LEN)
 
 
+def validate_limit(limit):
+    """Validate a page size: a positive integer."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise DDBArgsError("Limit must be a positive integer")
+
+
 def encode_pagination_cursor(exclusive_start_key):
     """Encode a pagination cursor from a DynamoDB ExclusiveStartKey."""
     try:

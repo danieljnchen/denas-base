@@ -409,8 +409,6 @@ class TestCursors:
             return
         assert all(r.ledger_id == L for r in rows)
 
-    @pytest.mark.xfail(strict=True, reason="BUG: limit=0 / negative is not "
-                       "validated and surfaces as DDBInternalError")
     @pytest.mark.parametrize("limit", [0, -1])
     def test_bad_limit_is_args_error(self, mgr, L, books, limit):
         with pytest.raises(DDBArgsError):

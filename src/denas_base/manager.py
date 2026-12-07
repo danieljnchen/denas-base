@@ -21,7 +21,12 @@ from .errors import (
 )
 from .mixins import AccountMixin, LedgerMixin, RuleMixin, TransactionMixin
 from .types import CLASS_MAP
-from .util import decode_pagination_cursor, encode_pagination_cursor, isotime
+from .util import (
+    decode_pagination_cursor,
+    encode_pagination_cursor,
+    isotime,
+    validate_limit,
+)
 
 
 class DENASBase(LedgerMixin, AccountMixin, TransactionMixin, RuleMixin):
@@ -403,6 +408,7 @@ class DENASBase(LedgerMixin, AccountMixin, TransactionMixin, RuleMixin):
         """
         params = dict(params, TableName=self.table_name)
         if limit is not None:
+            validate_limit(limit)
             params["Limit"] = limit
         if cursor is not None:
             params["ExclusiveStartKey"] = decode_pagination_cursor(cursor)
