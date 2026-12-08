@@ -219,22 +219,44 @@ class RuleMixin:
         validate_id(rule_id, what="rule")
         return self._get_rule(ledger_id, rule_id, consistent=False)
 
-    def list_rules(self, *, ledger_id, limit=50, cursor=None):
-        """One page of a Ledger's Recurring Rules, every Status, by id
-        (creation order).
+    def list_rules(self, *, ledger_id, status=None, limit=50, cursor=None):
+        """One page of a Ledger's Recurring Rules, by id (creation order).
+
+        status filters on the query (a FilterExpression), which DynamoDB
+        applies after reading limit Rules, so a page may hold fewer than
+        limit, or none, and still come with a cursor; keep reading until the
+        cursor is None.
+
+        Args:
+            status (str or RuleStatus or None): only Rules in this Status;
+                None for every Status
 
         Returns:
             tuple: (list[RecurringRule], str or None)
+
+        Raises:
+            DDBArgsError: if an argument is invalid
         """
         validate_ledger_id(ledger_id)
-        return self.run_query({
+        params = {
             "KeyConditionExpression": "#pk = :pk AND begins_with(#sk, :sk)",
             "ExpressionAttributeNames": {"#pk": "PK", "#sk": "SK"},
             "ExpressionAttributeValues": {
                 ":pk": self.ts.serialize(self.ledger_pk(ledger_id)),
                 ":sk": self.ts.serialize(RULE_SK_PREFIX),
             },
-        }, cursor=cursor, limit=limit)
+        }
+        if status is not None:
+            try:
+                status = RuleStatus(status)
+            except ValueError as exc:
+                raise DDBArgsError(f"Invalid status: {status!r}") from exc
+            params["FilterExpression"] = "#status = :status"
+            params["ExpressionAttributeNames"]["#status"] = "status"
+            params["ExpressionAttributeValues"][":status"] = (
+                self.serialize_value(status))
+
+        return self.run_query(params, cursor=cursor, limit=limit)
 
     def create_rule(self, *, ledger_id, name, rrule, start_date, lines,
                     creator, end_date=None, count=None, payee=None,

@@ -496,3 +496,34 @@ class TestDailyJob:
         after = mgr.get_rule(ledger_id=L, rule_id=rule.rule_id)
         assert after.version == 1
         assert after.updated_at > rule.updated_at
+
+
+class TestListStatus:
+    def test_filters(self, mgr, L, new_rule):
+        a = new_rule().rule
+        b = new_rule().rule
+        mgr.end_rule(ledger_id=L, rule_id=a.rule_id)
+        ended, _ = mgr.list_rules(ledger_id=L, status="ENDED")
+        assert [r.rule_id for r in ended] == [a.rule_id]
+        active, _ = mgr.list_rules(ledger_id=L, status=RuleStatus.ACTIVE)
+        assert [r.rule_id for r in active] == [b.rule_id]
+        assert mgr.list_rules(ledger_id=L, status="FAILED") == ([], None)
+
+    def test_pages_may_be_short_or_empty(self, mgr, L, new_rule):
+        rules = [new_rule().rule for _ in range(3)]
+        mgr.end_rule(ledger_id=L, rule_id=rules[1].rule_id)
+        pages, cursor = [], None
+        while True:
+            page, cursor = mgr.list_rules(ledger_id=L, status="ACTIVE",
+                                          limit=1, cursor=cursor)
+            pages.append([r.rule_id for r in page])
+            if cursor is None:
+                break
+        assert [] in pages
+        assert [i for page in pages for i in page] == [
+            rules[0].rule_id, rules[2].rule_id]
+
+    @pytest.mark.parametrize("status", ["active", "PAUSED", 1])
+    def test_bad_status(self, mgr, L, books, status):
+        with pytest.raises(DDBArgsError):
+            mgr.list_rules(ledger_id=L, status=status)
