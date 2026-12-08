@@ -19,11 +19,25 @@ class TxnLine(msgspec.Struct, kw_only=True):
     amount is an integer in the Ledger's smallest unit, in the Account's
     natural sign. cleared means the bank agrees with it. There is no per-line
     memo.
+
+    path is transient, like Account.path: the Account's current path, filled
+    in by the reads and writes that return the line, and None if the Account
+    is DELETED. It is UNSET (and so left out of every encoding) until filled
+    in, and never stored: the rows holding lines drop it in
+    storage_builtins(), and history snapshots drop it too, so a later rename
+    or move can't leave a stale path behind. The account is always
+    account_id.
     """
 
     account_id: str
+    path: str | None | msgspec.UnsetType = msgspec.UNSET
     amount: int
     cleared: bool = False
+
+
+def drop_line_paths(lines):
+    """Builtin lines (dicts) without their transient path, as stored."""
+    return [{k: v for k, v in line.items() if k != "path"} for line in lines]
 
 
 class HistoryEntry(msgspec.Struct, kw_only=True, omit_defaults=True):
@@ -116,6 +130,11 @@ class Transaction(BaseObject):
     def is_active(self):
         return self.status == TxnStatus.ACTIVE
 
+    def storage_builtins(self):
+        builtins = super().storage_builtins()
+        builtins["lines"] = drop_line_paths(builtins["lines"])
+        return builtins
+
     def history_entries(self):
         """The decoded history, oldest first, or None if not loaded."""
         if self.history is None:
@@ -123,5 +142,8 @@ class Transaction(BaseObject):
         return decode_history(self.history)
 
     def snapshot(self):
-        """The whole Transaction as a history entry records it."""
-        return {k: v for k, v in self.public_dict().items() if k != "history"}
+        """The whole Transaction as a history entry records it, without the
+        lines' transient paths."""
+        snap = {k: v for k, v in self.public_dict().items() if k != "history"}
+        snap["lines"] = drop_line_paths(snap["lines"])
+        return snap

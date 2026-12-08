@@ -260,6 +260,45 @@ class AccountMixin:
         for ancestor in self.account_ancestors(ledger_id, row):
             rows.setdefault(ancestor.account_id, ancestor)
 
+    def account_paths(self, ledger_id, account_ids=()):
+        """The current path of every Account in a Ledger, by id.
+
+        One read of the Ledger's Account rows, as list_accounts does. Any of
+        account_ids it missed (just created) is read as get_account would.
+        DELETED Accounts are left out, since they have no name of their own
+        any more (their marker is gone), so a caller looking one up gets
+        None; so does an id that isn't in the Ledger at all.
+
+        Returns:
+            dict: account_id -> path
+        """
+        rows = self._account_rows(ledger_id)
+        for account_id in set(account_ids):
+            try:
+                self._add_missed_row(ledger_id, rows, account_id)
+            except DDBMissingError:
+                continue
+        _fill_paths_and_totals(rows)
+        return {a.account_id: a.path for a in rows.values()
+                if a.status != AccountStatus.DELETED}
+
+    def fill_line_paths(self, ledger_id, lines):
+        """Set path on each TxnLine in lines from one account_paths read.
+
+        Lines are only ever filled in on the value returned to a caller;
+        nothing stored holds a path (see TxnLine). No read if there are no
+        lines.
+
+        Returns:
+            list[TxnLine]: lines
+        """
+        if lines:
+            paths = self.account_paths(
+                ledger_id, [line.account_id for line in lines])
+            for line in lines:
+                line.path = paths.get(line.account_id)
+        return lines
+
     def _account_rows(self, ledger_id, *, consistent=False):
         items = self.query_all({
             "ConsistentRead": consistent,

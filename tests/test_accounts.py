@@ -647,3 +647,17 @@ class TestListFilters:
         assert [a.path for a in mgr.list_accounts(
             ledger_id=L, account=new.account_id)] == ["Assets:Checking:Joint"]
 
+
+class TestAccountPaths:
+    def test_every_account_by_id(self, mgr, L, books):
+        paths = mgr.account_paths(L)
+        assert paths == {i: p for p, i in books.ids.items()}
+
+    def test_deleted_accounts_are_left_out(self, mgr, L, books):
+        mgr.delete_account(ledger_id=L, account="Assets:Savings")
+        paths = mgr.account_paths(L, [books.id("Assets:Savings")])
+        assert books.id("Assets:Savings") not in paths
+
+    def test_unknown_ids_are_left_out(self, mgr, L, books):
+        ghost = gen_id()
+        assert ghost not in mgr.account_paths(L, [ghost])

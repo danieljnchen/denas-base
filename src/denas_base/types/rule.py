@@ -10,14 +10,15 @@ import msgspec
 from ..const import RULE_SK_PREFIX
 from .base import BaseObject
 from .enums import RuleStatus
-from .transaction import TxnLine
+from .transaction import TxnLine, drop_line_paths
 
 
 class RuleTemplate(msgspec.Struct, kw_only=True):
     """The Transaction a Recurring Rule creates on each occurrence.
 
     Validated when the Rule is created by the same rules as a new
-    Transaction. Immutable, like the schedule.
+    Transaction. Immutable, like the schedule. Its lines' paths are transient,
+    as on a Transaction's (see TxnLine).
     """
 
     lines: list[TxnLine]
@@ -69,6 +70,12 @@ class RecurringRule(BaseObject):
     status: RuleStatus = RuleStatus.ACTIVE
     next_date: str | None = None
     last_error: str | None = None
+
+    def storage_builtins(self):
+        builtins = super().storage_builtins()
+        template = builtins["template"]
+        template["lines"] = drop_line_paths(template["lines"])
+        return builtins
 
     def index_membership(self):
         if self.status == RuleStatus.ACTIVE and self.next_date is not None:

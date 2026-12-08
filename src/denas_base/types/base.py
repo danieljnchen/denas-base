@@ -50,6 +50,8 @@ class BaseObject(msgspec.Struct, tag=True, tag_field="type",
     them, which is how the indexes stay sparse; see index_membership().
 
     TRANSIENT_ATTRS are computed when the row is read and never stored.
+    Rows with transient fields below the top level (a line's path) drop them
+    in storage_builtins().
     """
 
     type_version: str
@@ -134,11 +136,17 @@ class BaseObject(msgspec.Struct, tag=True, tag_field="type",
         if ts is None:
             ts = TypeSerializer()
 
-        builtins = msgspec.to_builtins(self, builtin_types=(bytes,))
         return {k: ts.serialize(v)
-                for k, v in builtins.items()
-                if k not in self.TRANSIENT_ATTRS
-                and (v is not None or k not in self.KEY_ATTRS)}
+                for k, v in self.storage_builtins().items()
+                if v is not None or k not in self.KEY_ATTRS}
+
+    def storage_builtins(self):
+        """This row as builtins, as stored: transient attributes left out,
+        bytes kept as bytes. Subclasses with transient fields nested below
+        the top level extend this to drop those too."""
+        builtins = msgspec.to_builtins(self, builtin_types=(bytes,))
+        return {k: v for k, v in builtins.items()
+                if k not in self.TRANSIENT_ATTRS}
 
     def serialized_pk(self, *, ts=None):
         if ts is None:

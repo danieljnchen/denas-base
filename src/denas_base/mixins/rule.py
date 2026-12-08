@@ -196,6 +196,11 @@ class RuleMixin:
 
     Since a Rule's schedule and template never change, an occurrence can
     never use an out-of-date template.
+
+    Every Rule returned to a caller has each template line's path filled in
+    (AccountMixin.fill_line_paths), including the Rule in a CatchUpResult
+    from create_rule and retry_rule. catch_up_rule and run_due_rules, which
+    only the daily job uses, don't spend the read.
     """
 
     def rule_sk(self, rule_id):
@@ -217,7 +222,8 @@ class RuleMixin:
         """
         validate_ledger_id(ledger_id)
         validate_id(rule_id, what="rule")
-        return self._get_rule(ledger_id, rule_id, consistent=False)
+        return self._with_template_paths(
+            self._get_rule(ledger_id, rule_id, consistent=False))
 
     def list_rules(self, *, ledger_id, status=None, limit=50, cursor=None):
         """One page of a Ledger's Recurring Rules, by id (creation order).
@@ -256,7 +262,21 @@ class RuleMixin:
             params["ExpressionAttributeValues"][":status"] = (
                 self.serialize_value(status))
 
-        return self.run_query(params, cursor=cursor, limit=limit)
+        rules, next_cursor = self.run_query(params, cursor=cursor,
+                                            limit=limit)
+        self.fill_line_paths(ledger_id, [line for rule in rules
+                                         for line in rule.template.lines])
+        return rules, next_cursor
+
+    def _with_template_paths(self, rule):
+        """rule, with its template lines' paths filled in."""
+        self.fill_line_paths(rule.ledger_id, rule.template.lines)
+        return rule
+
+    def _with_result_paths(self, result):
+        """A CatchUpResult, with its Rule's template paths filled in."""
+        self._with_template_paths(result.rule)
+        return result
 
     def create_rule(self, *, ledger_id, name, rrule, start_date, lines,
                     creator, end_date=None, count=None, payee=None,
@@ -326,8 +346,8 @@ class RuleMixin:
             creator=creator)
 
         self._put_rule(rule, sorted(accounts))
-        return self._catch_up(rule, creator=creator, today=today,
-                              limit=catch_up_limit)
+        return self._with_result_paths(self._catch_up(
+            rule, creator=creator, today=today, limit=catch_up_limit))
 
     @retry_on_transaction_conflict()
     def _put_rule(self, rule, account_ids):
@@ -358,9 +378,9 @@ class RuleMixin:
             DDBVersionConflictError: if version is set and did not match
         """
         validate_name(name)
-        return self._caller_rule_update(
+        return self._with_template_paths(self._caller_rule_update(
             ledger_id=ledger_id, rule_id=rule_id, version=version,
-            set_attrs={"name": name}, what="rule rename")
+            set_attrs={"name": name}, what="rule rename"))
 
     def retry_rule(self, *, ledger_id, rule_id, creator, version=None,
                    today=None, catch_up_limit=INTERFACE_CATCH_UP_LIMIT):
@@ -380,8 +400,8 @@ class RuleMixin:
         validate_creator(creator)
         rule = self._retry_rule_update(ledger_id=ledger_id, rule_id=rule_id,
                                        version=version)
-        return self._catch_up(rule, creator=creator, today=today,
-                              limit=catch_up_limit)
+        return self._with_result_paths(self._catch_up(
+            rule, creator=creator, today=today, limit=catch_up_limit))
 
     @retry_on_transaction_conflict()
     def _retry_rule_update(self, *, ledger_id, rule_id, version):
@@ -417,14 +437,14 @@ class RuleMixin:
             DDBRuleStatusError: if it is already ENDED
             DDBVersionConflictError: if version is set and did not match
         """
-        return self._caller_rule_update(
+        return self._with_template_paths(self._caller_rule_update(
             ledger_id=ledger_id, rule_id=rule_id, version=version,
             set_attrs={"status": RuleStatus.ENDED},
             remove=["next_date", "last_error", "GSI1PK", "GSI1SK"],
             conditions=["#status IN (:active, :failed)"],
             values={":active": RuleStatus.ACTIVE,
                     ":failed": RuleStatus.FAILED},
-            what="rule end")
+            what="rule end"))
 
     def _caller_rule_update(self, *, ledger_id, rule_id, version, set_attrs,
                             what, remove=None, conditions=(), values=None):
