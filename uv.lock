@@ -292,6 +292,7 @@ source = { editable = "." }
 dependencies = [
     { name = "boto3" },
     { name = "msgspec" },
+    { name = "python-dateutil" },
 ]
 
 [package.dev-dependencies]
@@ -306,6 +307,7 @@ dev = [
 requires-dist = [
     { name = "boto3", specifier = "~=1.43.40" },
     { name = "msgspec", specifier = "~=0.21.1" },
+    { name = "python-dateutil", specifier = "~=2.9.0" },
 ]
 
 [package.metadata.requires-dev]
