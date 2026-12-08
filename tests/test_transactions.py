@@ -5,19 +5,24 @@
 """Transactions: validation, balances, edits, deletes, history, listings."""
 
 import datetime as dt
+import gzip
+import json
 
+import msgspec
 import pytest
 
 from denas_base.const import MAX_TXN_LINES
 from denas_base.errors import (
     DDBAccountStatusError,
     DDBArgsError,
+    DDBInternalError,
     DDBMissingError,
     DDBTransactionConflictError,
     DDBTransactionStatusError,
     DDBVersionConflictError,
 )
 from denas_base.types import TxnLine, TxnSource, TxnStatus
+from denas_base.util import gen_id
 
 
 @pytest.fixture
@@ -580,6 +585,171 @@ class TestDelete:
                                    creator="t", version=1)
 
     def test_missing(self, mgr, L, books):
-        from denas_base.util import gen_id
         with pytest.raises(DDBMissingError):
             mgr.delete_transaction(ledger_id=L, txn_id=gen_id(), creator="t")
+
+
+def line_paths(txn):
+    return [(line.path, line.amount) for line in txn.lines]
+
+
+GROCERY_PATHS = [("Expenses:Groceries", 8000), ("Liabilities:Visa", 8000)]
+
+
+class TestLinePaths:
+    def test_every_result_names_paths(self, mgr, L, new_txn):
+        txn = new_txn(needs_review=True)
+        assert line_paths(txn) == GROCERY_PATHS
+        assert line_paths(mgr.get_transaction(
+            ledger_id=L, txn_id=txn.txn_id)) == GROCERY_PATHS
+        assert line_paths(mgr.list_transactions(
+            ledger_id=L)[0][0]) == GROCERY_PATHS
+        assert line_paths(mgr.list_review_queue(
+            ledger_id=L)[0][0]) == GROCERY_PATHS
+        edited = mgr.edit_transaction(
+            ledger_id=L, txn_id=txn.txn_id, creator="t",
+            lines=lines(("Expenses:Groceries:Costco", 8000),
+                        ("Liabilities:Visa", 8000)))
+        assert line_paths(edited) == [("Expenses:Groceries:Costco", 8000),
+                                      ("Liabilities:Visa", 8000)]
+        deleted = mgr.delete_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                         creator="t")
+        assert line_paths(deleted)[1] == ("Liabilities:Visa", 8000)
+
+    def test_public_json_puts_path_next_to_account_id(self, new_txn, books):
+        txn = new_txn()
+        line = msgspec.to_builtins(txn.public_dict())["lines"][0]
+        assert list(line.items()) == [
+            ("account_id", books.id("Expenses:Groceries")),
+            ("path", "Expenses:Groceries"), ("amount", 8000),
+            ("cleared", False)]
+
+    def test_paths_are_current(self, mgr, L, new_txn):
+        txn = new_txn()
+        mgr.rename_account(ledger_id=L, account="Expenses:Groceries",
+                           name="Food", creator="t")
+        assert line_paths(mgr.get_transaction(
+            ledger_id=L, txn_id=txn.txn_id))[0] == ("Expenses:Food", 8000)
+
+    def test_deleted_account_has_no_path(self, mgr, L, new_txn):
+        txn = new_txn([("Assets:Savings", 100), ("Assets:Checking", -100)])
+        mgr.delete_transaction(ledger_id=L, txn_id=txn.txn_id, creator="t")
+        mgr.delete_account(ledger_id=L, account="Assets:Savings")
+        tombstone = mgr.get_transaction(ledger_id=L, txn_id=txn.txn_id)
+        assert line_paths(tombstone) == [(None, 100),
+                                         ("Assets:Checking", -100)]
+        line = msgspec.to_builtins(tombstone.public_dict())["lines"][0]
+        assert line["path"] is None
+
+    def test_one_account_read_per_call(self, mgr, L, new_txn, monkeypatch):
+        for _ in range(3):
+            new_txn()
+        reads = []
+        real = mgr._account_rows
+        monkeypatch.setattr(mgr, "_account_rows",
+                            lambda *a, **k: (reads.append(a), real(*a, **k))[1])
+        mgr.list_transactions(ledger_id=L)
+        assert len(reads) == 1
+
+    def test_empty_page_reads_no_accounts(self, mgr, L, books, monkeypatch):
+        monkeypatch.setattr(mgr, "_account_rows", None)
+        assert mgr.list_transactions(ledger_id=L) == ([], None)
+
+    def test_returned_lines_can_be_passed_back(self, mgr, L, new_txn):
+        txn = new_txn()
+        edited = mgr.edit_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                      creator="t", lines=txn.lines,
+                                      payee="x")
+        assert line_paths(edited) == GROCERY_PATHS
+
+    def test_paths_are_never_stored(self, mgr, L, new_txn, get_raw):
+        txn = new_txn()
+        mgr.edit_transaction(ledger_id=L, txn_id=txn.txn_id, creator="t",
+                             lines=txn.lines, payee="x")
+        raw = get_raw(txn.PK, txn.SK)
+        for line in raw["lines"]["L"]:
+            assert set(line["M"]) == {"account_id", "amount", "cleared"}
+        history = json.loads(gzip.decompress(raw["history"]["B"]))
+        for entry in history:
+            for line in entry["transaction"]["lines"]:
+                assert set(line) == {"account_id", "amount", "cleared"}
+
+    def test_dump_has_ids_only(self, mgr, L, new_txn):
+        txn = new_txn()
+        dumped = [r for r in mgr.dump_ledger(ledger_id=L)[0]
+                  if r.SK == txn.SK]
+        assert dumped[0].lines[0].path is msgspec.UNSET
+        assert "path" not in msgspec.to_builtins(
+            dumped[0].public_dict())["lines"][0]
+
+
+class TestHistoryPaths:
+    def test_each_snapshot_names_current_paths(self, mgr, L, new_txn, books):
+        txn = new_txn()
+        mgr.edit_transaction(ledger_id=L, txn_id=txn.txn_id, creator="t",
+                             payee="x")
+        mgr.rename_account(ledger_id=L, account="Liabilities:Visa",
+                           name="Amex", creator="t")
+        history = mgr.get_transaction_history(ledger_id=L, txn_id=txn.txn_id)
+        for entry in history:
+            assert [list(line.items()) for line in
+                    entry.transaction["lines"]] == [
+                [("account_id", books.id("Expenses:Groceries")),
+                 ("path", "Expenses:Groceries"), ("amount", 8000),
+                 ("cleared", False)],
+                [("account_id", books.id("Liabilities:Visa")),
+                 ("path", "Liabilities:Amex"), ("amount", 8000),
+                 ("cleared", False)]]
+
+    def test_account_deleted_since(self, mgr, L, new_txn):
+        txn = new_txn([("Assets:Savings", 100), ("Assets:Checking", -100)])
+        mgr.edit_transaction(
+            ledger_id=L, txn_id=txn.txn_id, creator="t",
+            lines=lines(("Assets:Checking", -100),
+                        ("Expenses:Groceries", 100)))
+        mgr.delete_account(ledger_id=L, account="Assets:Savings")
+        history = mgr.get_transaction_history(ledger_id=L, txn_id=txn.txn_id)
+        assert [line["path"] for line in history[0].transaction["lines"]] == [
+            None, "Assets:Checking"]
+
+    def test_delete_entry_stays_empty(self, mgr, L, new_txn):
+        txn = new_txn()
+        mgr.delete_transaction(ledger_id=L, txn_id=txn.txn_id, creator="t")
+        history = mgr.get_transaction_history(ledger_id=L, txn_id=txn.txn_id)
+        assert history[-1].transaction is None
+        assert history[0].transaction["lines"][0]["path"] == \
+            "Expenses:Groceries"
+
+
+class TestPathsAfterAWriteFailSoft:
+    @pytest.fixture
+    def paths_read_fails(self, mgr, monkeypatch):
+        def _fail(*args, **kwargs):
+            raise DDBInternalError("paths read failed")
+        monkeypatch.setattr(mgr, "account_paths", _fail)
+
+    def test_create_still_returns(self, mgr, L, new_txn, get_raw,
+                                  paths_read_fails):
+        txn = new_txn()
+        assert [line.path for line in txn.lines] == [None, None]
+        assert get_raw(txn.PK, txn.SK)["txn_id"] == {"S": txn.txn_id}
+
+    def test_edit_and_delete_still_return(self, mgr, L, new_txn, monkeypatch,
+                                          get_raw):
+        txn = new_txn()
+        monkeypatch.setattr(mgr, "account_paths",
+                            lambda *a, **k: 1 / 0)
+        edited = mgr.edit_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                      creator="t", payee="x")
+        assert [line.path for line in edited.lines] == [None, None]
+        deleted = mgr.delete_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                         creator="t")
+        assert deleted.status == TxnStatus.DELETED
+        assert get_raw(txn.PK, txn.SK)["status"] == {"S": "DELETED"}
+
+    def test_reads_still_raise(self, mgr, L, new_txn, paths_read_fails):
+        txn = new_txn()
+        with pytest.raises(DDBInternalError):
+            mgr.get_transaction(ledger_id=L, txn_id=txn.txn_id)
+        with pytest.raises(DDBInternalError):
+            mgr.list_transactions(ledger_id=L)

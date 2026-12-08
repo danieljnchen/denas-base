@@ -4,7 +4,7 @@
 
 [project]
 name = "denas-base"
-version = "0.0.1"
+version = "0.0.2"
 description = "DENAS, a double-entry accounting system backed by DynamoDB"
 readme = "README.md"
 license = "MIT"

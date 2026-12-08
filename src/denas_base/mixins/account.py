@@ -170,8 +170,10 @@ class AccountMixin:
                                   ledger_id=ledger_id, account_id=account_id)
             return account
 
-    def list_accounts(self, *, ledger_id, include_deleted=False):
-        """Every Account in a Ledger, each with its path and total.
+    def list_accounts(self, *, ledger_id, account=None, status=None,
+                      include_deleted=False):
+        """Every Account in a Ledger, or one subtree, each with its path and
+        total.
 
         total is the Account's own balance plus all of its descendants',
         added up here from the Ledger's Account rows; nothing stored holds
@@ -179,19 +181,52 @@ class AccountMixin:
         eventually consistent, so a total can briefly miss a write that has
         just succeeded.
 
+        The filters apply after totals are computed, so a total always
+        includes every descendant, whatever the filters leave out.
+
         Sorted by path.
+
+        Args:
+            ledger_id (str): the Ledger
+            account (str or None): an id or path; only that Account and its
+                descendants are listed
+            status (str or AccountStatus or None): only Accounts in this
+                Status. DELETED Accounts are listed only with
+                include_deleted, so status DELETED without it is refused
+                rather than always listing nothing.
+            include_deleted (bool): also list DELETED Accounts
 
         Returns:
             list[Account]
 
         Raises:
-            DDBArgsError: if ledger_id is invalid
+            DDBArgsError: if an argument is invalid
+            DDBMissingError: if account does not exist
         """
         validate_ledger_id(ledger_id)
+        if status is not None:
+            try:
+                status = AccountStatus(status)
+            except ValueError as exc:
+                raise DDBArgsError(f"Invalid status: {status!r}") from exc
+            if status == AccountStatus.DELETED and not include_deleted:
+                raise DDBArgsError(
+                    "status DELETED needs include_deleted=True")
+        account_id = (self.resolve_account_id(ledger_id, account)
+                      if account is not None else None)
+
         rows = self._account_rows(ledger_id)
+        if account_id is not None:
+            self._add_missed_row(ledger_id, rows, account_id)
         _fill_paths_and_totals(rows)
-        accounts = [a for a in rows.values()
-                    if include_deleted or a.status != AccountStatus.DELETED]
+
+        accounts = rows.values()
+        if account_id is not None:
+            subtree = _subtree_ids(rows, account_id)
+            accounts = [a for a in accounts if a.account_id in subtree]
+        accounts = [a for a in accounts
+                    if (include_deleted or a.status != AccountStatus.DELETED)
+                    and (status is None or a.status == status)]
         return sorted(accounts, key=lambda a: [n.casefold()
                                                for n in a.path.split(":")])
 
@@ -206,15 +241,83 @@ class AccountMixin:
         account_id = self.resolve_account_id(ledger_id, account)
 
         rows = self._account_rows(ledger_id)
-        if account_id not in rows:
-            # Just created, and not yet in the eventually consistent query.
-            row = self.get_account_row(ledger_id, account_id, consistent=True)
-            rows[account_id] = row
-            for ancestor in self.account_ancestors(ledger_id, row):
-                rows.setdefault(ancestor.account_id, ancestor)
-
+        self._add_missed_row(ledger_id, rows, account_id)
         _fill_paths_and_totals(rows)
         return rows[account_id]
+
+    def _add_missed_row(self, ledger_id, rows, account_id):
+        """Add account_id to rows (id -> Account) if the eventually
+        consistent query missed it (just created), read with ConsistentRead
+        along with its ancestors, so its path can be built.
+
+        Raises:
+            DDBMissingError: if the Account does not exist
+        """
+        if account_id in rows:
+            return
+        row = self.get_account_row(ledger_id, account_id, consistent=True)
+        rows[account_id] = row
+        for ancestor in self.account_ancestors(ledger_id, row):
+            rows.setdefault(ancestor.account_id, ancestor)
+
+    def account_paths(self, ledger_id, account_ids=()):
+        """The current path of every Account in a Ledger, by id.
+
+        One read of the Ledger's Account rows, as list_accounts does. Any of
+        account_ids it missed (just created) is read as get_account would.
+        DELETED Accounts are left out, since they have no name of their own
+        any more (their marker is gone), so a caller looking one up gets
+        None; so does an id that isn't in the Ledger at all.
+
+        Returns:
+            dict: account_id -> path
+        """
+        rows = self._account_rows(ledger_id)
+        for account_id in set(account_ids):
+            try:
+                self._add_missed_row(ledger_id, rows, account_id)
+            except DDBMissingError:
+                continue
+        _fill_paths_and_totals(rows)
+        return {a.account_id: a.path for a in rows.values()
+                if a.status != AccountStatus.DELETED}
+
+    def fill_line_paths(self, ledger_id, lines):
+        """Set path on each TxnLine in lines from one account_paths read.
+
+        Lines are only ever filled in on the value returned to a caller;
+        nothing stored holds a path (see TxnLine). No read if there are no
+        lines.
+
+        Returns:
+            list[TxnLine]: lines
+        """
+        if lines:
+            paths = self.account_paths(
+                ledger_id, [line.account_id for line in lines])
+            for line in lines:
+                line.path = paths.get(line.account_id)
+        return lines
+
+    def fill_written_line_paths(self, ledger_id, lines):
+        """fill_line_paths for the result of a write that has committed.
+
+        The write has already happened, so a failed read must not report it
+        as failed: every path is left None and the failure is logged, as for
+        _reread_account. Reads use fill_line_paths and let it raise, since
+        nothing was written.
+
+        Returns:
+            list[TxnLine]: lines
+        """
+        try:
+            return self.fill_line_paths(ledger_id, lines)
+        except Exception:
+            self.logger.warning("Can't fill in the paths of written lines",
+                                ledger_id=ledger_id, exc_info=True)
+            for line in lines:
+                line.path = None
+            return lines
 
     def _account_rows(self, ledger_id, *, consistent=False):
         items = self.query_all({
@@ -796,6 +899,21 @@ def _subtree_height(rows, account_id):
             return height
         seen.update(level)
         height += 1
+
+
+def _subtree_ids(rows, account_id):
+    """account_id and the ids of all of its descendants among rows
+    (id -> Account), DELETED ones included."""
+    children = {}
+    for account in rows.values():
+        children.setdefault(account.parent_id, []).append(account.account_id)
+
+    found, level = {account_id}, [account_id]
+    while level:
+        level = [child for parent in level
+                 for child in children.get(parent, []) if child not in found]
+        found.update(level)
+    return found
 
 
 def _fill_paths_and_totals(rows):

@@ -223,6 +223,31 @@ class TestSerialization:
         assert "path" not in item and "total" not in item
         assert account.public_dict()["path"] == "Assets"
 
+    def test_line_paths_are_not_stored(self, ts):
+        txn = make_txn()
+        txn.lines[0].path = "Assets"
+        txn.lines[1].path = None
+        item = txn.serialize(ts=ts)
+        for line in item["lines"]["L"]:
+            assert set(line["M"]) == {"account_id", "amount", "cleared"}
+        assert [line["path"] for line in txn.public_dict()["lines"]] == [
+            "Assets", None]
+
+    def test_unfilled_line_path_is_left_out(self, ts):
+        txn = make_txn()
+        assert "path" not in txn.public_dict()["lines"][0]
+        assert "path" not in msgspec.json.decode(
+            msgspec.json.encode(txn.lines[0]))
+
+    def test_rule_template_paths_are_not_stored(self, ts, td):
+        rule = make_rule(template=RuleTemplate(
+            lines=[TxnLine(account_id="a", amount=5, path="Assets")]))
+        item = rule.serialize(ts=ts)
+        line = item["template"]["M"]["lines"]["L"][0]["M"]
+        assert set(line) == {"account_id", "amount", "cleared"}
+        back = RecurringRule.from_item(item, td=td)
+        assert back.template.lines[0].path is msgspec.UNSET
+
     def test_public_dict_has_no_keys(self):
         public = make_txn(needs_review=True).public_dict()
         for key in ("PK", "SK", "GSI1PK", "GSI1SK", "GSI2PK", "GSI2SK"):
@@ -264,3 +289,8 @@ class TestHistory:
         assert "history" not in snap and "PK" not in snap
         assert snap["lines"][0] == {"account_id": "a", "amount": 5,
                                     "cleared": False}
+
+    def test_snapshot_has_no_line_paths(self):
+        txn = make_txn()
+        txn.lines[0].path = "Assets"
+        assert "path" not in txn.snapshot()["lines"][0]

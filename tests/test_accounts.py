@@ -567,3 +567,97 @@ class TestUpdateAccount:
 
     def test_top_level_description_is_allowed(self, mgr, L, books):
         mgr.update_account(ledger_id=L, account="Assets", description="x")
+
+
+class TestListFilters:
+    def test_subtree_by_path_or_id(self, mgr, L, books):
+        by_path = [a.path for a in mgr.list_accounts(
+            ledger_id=L, account="expenses:groceries")]
+        assert by_path == ["Expenses:Groceries", "Expenses:Groceries:Costco"]
+        by_id = [a.path for a in mgr.list_accounts(
+            ledger_id=L, account=books.id("Expenses:Groceries"))]
+        assert by_id == by_path
+
+    def test_whole_tree_under_a_top_level_account(self, mgr, L, books):
+        paths = [a.path for a in mgr.list_accounts(ledger_id=L,
+                                                   account="Assets")]
+        assert paths == ["Assets", "Assets:Checking", "Assets:Savings"]
+
+    def test_status(self, mgr, L, books):
+        mgr.close_account(ledger_id=L, account="Assets:Savings")
+        assert [a.path for a in mgr.list_accounts(
+            ledger_id=L, status="CLOSED")] == ["Assets:Savings"]
+        open_paths = [a.path for a in mgr.list_accounts(
+            ledger_id=L, status=AccountStatus.OPEN)]
+        assert "Assets:Savings" not in open_paths
+        assert len(open_paths) == 11
+
+    def test_both_filters(self, mgr, L, books):
+        mgr.close_account(ledger_id=L, account="Assets:Savings")
+        assert [a.path for a in mgr.list_accounts(
+            ledger_id=L, account="Assets", status="OPEN")] == [
+                "Assets", "Assets:Checking"]
+
+    def test_totals_include_what_the_filters_leave_out(self, mgr, L, books):
+        txn(mgr, L, ("Expenses:Groceries:Costco", 500),
+            ("Liabilities:Visa", 500))
+        mgr.close_account(ledger_id=L, account="Expenses:Groceries:Costco")
+        listed = mgr.list_accounts(ledger_id=L, account="Expenses:Groceries",
+                                   status="OPEN")
+        assert [(a.path, a.total) for a in listed] == [
+            ("Expenses:Groceries", 500)]
+
+    def test_deleted_needs_include_deleted(self, mgr, L, books):
+        mgr.delete_account(ledger_id=L, account="Assets:Savings")
+        with pytest.raises(DDBArgsError):
+            mgr.list_accounts(ledger_id=L, status="DELETED")
+        assert [a.path for a in mgr.list_accounts(
+            ledger_id=L, status="DELETED", include_deleted=True)] == [
+                "Assets:Savings"]
+
+    def test_deleted_account_by_id(self, mgr, L, books):
+        savings = books.id("Assets:Savings")
+        mgr.delete_account(ledger_id=L, account=savings)
+        assert mgr.list_accounts(ledger_id=L, account=savings) == []
+        assert [a.account_id for a in mgr.list_accounts(
+            ledger_id=L, account=savings, include_deleted=True)] == [savings]
+
+    @pytest.mark.parametrize("status", ["open", "PAUSED", 3])
+    def test_bad_status(self, mgr, L, books, status):
+        with pytest.raises(DDBArgsError):
+            mgr.list_accounts(ledger_id=L, status=status)
+
+    def test_unknown_account(self, mgr, L, books):
+        with pytest.raises(DDBMissingError):
+            mgr.list_accounts(ledger_id=L, account="Assets:Nope")
+        with pytest.raises(DDBMissingError):
+            mgr.list_accounts(ledger_id=L, account=gen_id())
+
+    def test_account_the_query_missed(self, mgr, L, books, monkeypatch):
+        # Just created, so not yet in the eventually consistent query.
+        new = create(mgr, L, "Assets:Checking:Joint")
+        real = mgr._account_rows
+
+        def stale(ledger_id, **kwargs):
+            rows = real(ledger_id, **kwargs)
+            rows.pop(new.account_id)
+            return rows
+
+        monkeypatch.setattr(mgr, "_account_rows", stale)
+        assert [a.path for a in mgr.list_accounts(
+            ledger_id=L, account=new.account_id)] == ["Assets:Checking:Joint"]
+
+
+class TestAccountPaths:
+    def test_every_account_by_id(self, mgr, L, books):
+        paths = mgr.account_paths(L)
+        assert paths == {i: p for p, i in books.ids.items()}
+
+    def test_deleted_accounts_are_left_out(self, mgr, L, books):
+        mgr.delete_account(ledger_id=L, account="Assets:Savings")
+        paths = mgr.account_paths(L, [books.id("Assets:Savings")])
+        assert books.id("Assets:Savings") not in paths
+
+    def test_unknown_ids_are_left_out(self, mgr, L, books):
+        ghost = gen_id()
+        assert ghost not in mgr.account_paths(L, [ghost])

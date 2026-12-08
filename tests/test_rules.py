@@ -9,10 +9,15 @@ import datetime as dt
 import pytest
 from botocore.exceptions import ClientError
 
-from denas_base.const import INTERFACE_CATCH_UP_LIMIT, RECURRING_JOB_CREATOR
+from denas_base.const import (
+    INTERFACE_CATCH_UP_LIMIT,
+    RECURRING_JOB_CREATOR,
+    TXN_SK_PREFIX,
+)
 from denas_base.errors import (
     DDBAccountStatusError,
     DDBArgsError,
+    DDBInternalError,
     DDBMissingError,
     DDBRuleStatusError,
     DDBVersionConflictError,
@@ -496,3 +501,122 @@ class TestDailyJob:
         after = mgr.get_rule(ledger_id=L, rule_id=rule.rule_id)
         assert after.version == 1
         assert after.updated_at > rule.updated_at
+
+
+def template_paths(rule):
+    return [line.path for line in rule.template.lines]
+
+
+PAYCHECK_PATHS = ["Assets:Checking", "Income:Salary"]
+
+
+class TestTemplatePaths:
+    def test_every_result_names_paths(self, mgr, L, new_rule):
+        created = new_rule()
+        rule = created.rule
+        assert template_paths(rule) == PAYCHECK_PATHS
+        assert template_paths(mgr.get_rule(
+            ledger_id=L, rule_id=rule.rule_id)) == PAYCHECK_PATHS
+        assert template_paths(mgr.list_rules(
+            ledger_id=L)[0][0]) == PAYCHECK_PATHS
+        assert template_paths(mgr.rename_rule(
+            ledger_id=L, rule_id=rule.rule_id, name="Pay")) == PAYCHECK_PATHS
+        assert template_paths(mgr.end_rule(
+            ledger_id=L, rule_id=rule.rule_id)) == PAYCHECK_PATHS
+
+    def test_retry_result(self, mgr, L, new_rule):
+        rule = new_rule(today=D(2026, 1, 1)).rule
+        mgr.close_account(ledger_id=L, account="Income:Salary")
+        mgr.catch_up_rule(ledger_id=L, rule_id=rule.rule_id, creator="x",
+                          today=D(2026, 3, 1))
+        mgr.reopen_account(ledger_id=L, account="Income:Salary")
+        result = mgr.retry_rule(ledger_id=L, rule_id=rule.rule_id,
+                                creator="fixer", today=D(2026, 3, 1))
+        assert template_paths(result.rule) == PAYCHECK_PATHS
+
+    def test_paths_are_current(self, mgr, L, new_rule):
+        rule = new_rule().rule
+        mgr.rename_account(ledger_id=L, account="Income:Salary",
+                           name="Wages", creator="t")
+        assert template_paths(mgr.get_rule(
+            ledger_id=L, rule_id=rule.rule_id)) == [
+                "Assets:Checking", "Income:Wages"]
+
+    def test_deleted_account_has_no_path(self, mgr, L, new_rule):
+        rule = new_rule().rule
+        mgr.end_rule(ledger_id=L, rule_id=rule.rule_id)
+        mgr.delete_account(ledger_id=L, account="Income:Salary")
+        assert template_paths(mgr.get_rule(
+            ledger_id=L, rule_id=rule.rule_id)) == ["Assets:Checking", None]
+
+    def test_paths_are_never_stored(self, mgr, L, new_rule, get_raw):
+        result = new_rule(today=D(2026, 2, 1))
+        assert template_paths(result.rule) == PAYCHECK_PATHS
+        raw = get_raw(result.rule.PK, result.rule.SK)
+        for line in raw["template"]["M"]["lines"]["L"]:
+            assert set(line["M"]) == {"account_id", "amount", "cleared"}
+        assert len(result.txn_ids) == 2
+        for txn_id in result.txn_ids:
+            row = get_raw(f"LEDGER#{L}", f"{TXN_SK_PREFIX}{txn_id}")
+            for line in row["lines"]["L"]:
+                assert set(line["M"]) == {"account_id", "amount", "cleared"}
+
+
+class TestListStatus:
+    def test_filters(self, mgr, L, new_rule):
+        a = new_rule().rule
+        b = new_rule().rule
+        mgr.end_rule(ledger_id=L, rule_id=a.rule_id)
+        ended, _ = mgr.list_rules(ledger_id=L, status="ENDED")
+        assert [r.rule_id for r in ended] == [a.rule_id]
+        active, _ = mgr.list_rules(ledger_id=L, status=RuleStatus.ACTIVE)
+        assert [r.rule_id for r in active] == [b.rule_id]
+        assert mgr.list_rules(ledger_id=L, status="FAILED") == ([], None)
+
+    def test_pages_may_be_short_or_empty(self, mgr, L, new_rule):
+        rules = [new_rule().rule for _ in range(3)]
+        mgr.end_rule(ledger_id=L, rule_id=rules[1].rule_id)
+        pages, cursor = [], None
+        while True:
+            page, cursor = mgr.list_rules(ledger_id=L, status="ACTIVE",
+                                          limit=1, cursor=cursor)
+            pages.append([r.rule_id for r in page])
+            if cursor is None:
+                break
+        assert [] in pages
+        assert [i for page in pages for i in page] == [
+            rules[0].rule_id, rules[2].rule_id]
+
+    @pytest.mark.parametrize("status", ["active", "PAUSED", 1])
+    def test_bad_status(self, mgr, L, books, status):
+        with pytest.raises(DDBArgsError):
+            mgr.list_rules(ledger_id=L, status=status)
+
+
+class TestPathsAfterAWriteFailSoft:
+    @pytest.fixture
+    def paths_read_fails(self, mgr, monkeypatch):
+        def _fail(*args, **kwargs):
+            raise DDBInternalError("paths read failed")
+        monkeypatch.setattr(mgr, "account_paths", _fail)
+
+    def test_create_still_returns(self, mgr, L, new_rule, get_raw,
+                                  paths_read_fails):
+        result = new_rule(today=D(2026, 2, 1))
+        assert template_paths(result.rule) == [None, None]
+        assert len(result.txn_ids) == 2
+        raw = get_raw(result.rule.PK, result.rule.SK)
+        assert raw["rule_id"] == {"S": result.rule.rule_id}
+
+    def test_end_still_returns(self, mgr, L, new_rule, monkeypatch):
+        rule = new_rule().rule
+        monkeypatch.setattr(mgr, "account_paths", lambda *a, **k: 1 / 0)
+        ended = mgr.end_rule(ledger_id=L, rule_id=rule.rule_id)
+        assert ended.status == RuleStatus.ENDED
+        assert template_paths(ended) == [None, None]
+
+    def test_reads_still_raise(self, mgr, L, new_rule, monkeypatch):
+        rule = new_rule().rule
+        monkeypatch.setattr(mgr, "account_paths", lambda *a, **k: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            mgr.get_rule(ledger_id=L, rule_id=rule.rule_id)

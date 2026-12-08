@@ -76,6 +76,14 @@ class TransactionMixin:
     update. On a failed fence DENAS re-reads with ConsistentRead, recomputes
     and retries; a caller that named a version gets DDBVersionConflictError
     instead.
+
+    Every Transaction returned has each line's path filled in from one read
+    of the Ledger's Accounts per call (AccountMixin.fill_line_paths); so do
+    the snapshots in get_transaction_history. After a write, a failed read
+    leaves the paths None rather than failing the write that committed
+    (fill_written_line_paths). Paths are never stored: a
+    rename or move rewrites nothing that refers to the Account, so a stored
+    path would go stale.
     """
 
     def txn_sk(self, txn_id):
@@ -326,6 +334,7 @@ class TransactionMixin:
             self._raise_for_account_failure(exc.failed, account_ids, 1)
             raise DDBInternalError("Transaction id collision") from exc
 
+        self.fill_written_line_paths(ledger_id, txn.lines)
         return txn
 
     # ------------------------------------------------------------------
@@ -341,7 +350,9 @@ class TransactionMixin:
         """
         validate_ledger_id(ledger_id)
         validate_id(txn_id, what="transaction")
-        return self._get_txn(ledger_id, txn_id, consistent=False)
+        txn = self._get_txn(ledger_id, txn_id, consistent=False)
+        self.fill_line_paths(ledger_id, txn.lines)
+        return txn
 
     def _get_txn(self, ledger_id, txn_id, *, consistent):
         try:
@@ -353,11 +364,30 @@ class TransactionMixin:
     def get_transaction_history(self, *, ledger_id, txn_id):
         """A Transaction's history, oldest first.
 
+        Each entry's transaction has each line's path added next to its
+        account_id: the Account's path now, not when the entry was written,
+        and None if it has since been DELETED. The stored history holds ids
+        only.
+
         Returns:
             list[HistoryEntry]
+
+        Raises:
+            DDBArgsError: if an id is invalid
+            DDBMissingError: if it does not exist
         """
-        return decode_history(self.get_transaction(
-            ledger_id=ledger_id, txn_id=txn_id).history)
+        validate_ledger_id(ledger_id)
+        validate_id(txn_id, what="transaction")
+        entries = decode_history(
+            self._get_txn(ledger_id, txn_id, consistent=False).history)
+        snapshots = [e.transaction for e in entries
+                     if e.transaction is not None]
+        paths = self.account_paths(
+            ledger_id, [line["account_id"] for snap in snapshots
+                        for line in snap["lines"]])
+        for snap in snapshots:
+            snap["lines"] = [_with_path(line, paths) for line in snap["lines"]]
+        return entries
 
     def list_transactions(self, *, ledger_id, start_date=None, end_date=None,
                           newest_first=False, limit=50, cursor=None):
@@ -414,6 +444,8 @@ class TransactionMixin:
         # The indexes project ALL attributes; listings leave history out.
         for txn in txns:
             txn.history = None
+        self.fill_line_paths(ledger_id,
+                             [line for txn in txns for line in txn.lines])
         return txns, next_cursor
 
     # ------------------------------------------------------------------
@@ -551,9 +583,11 @@ class TransactionMixin:
                              transaction=row.snapshot())])
             return row, txn.lines, new_lines
 
-        return self._fenced_txn_write(ledger_id=ledger_id, txn_id=txn_id,
-                                      version=version, plan=plan,
-                                      what="transaction edit")
+        txn = self._fenced_txn_write(ledger_id=ledger_id, txn_id=txn_id,
+                                     version=version, plan=plan,
+                                     what="transaction edit")
+        self.fill_written_line_paths(ledger_id, txn.lines)
+        return txn
 
     @retry_on_transaction_conflict()
     def delete_transaction(self, *, ledger_id, txn_id, creator, version=None):
@@ -595,9 +629,21 @@ class TransactionMixin:
                              version=row.version, deleted=True)])
             return row, txn.lines, []
 
-        return self._fenced_txn_write(ledger_id=ledger_id, txn_id=txn_id,
-                                      version=version, plan=plan,
-                                      what="transaction delete")
+        txn = self._fenced_txn_write(ledger_id=ledger_id, txn_id=txn_id,
+                                     version=version, plan=plan,
+                                     what="transaction delete")
+        self.fill_written_line_paths(ledger_id, txn.lines)
+        return txn
+
+
+def _with_path(line, paths):
+    """A history snapshot's line (a dict) with path after account_id."""
+    out = {}
+    for key, value in line.items():
+        out[key] = value
+        if key == "account_id":
+            out["path"] = paths.get(value)
+    return out
 
 
 def _lines_by_account(lines):
