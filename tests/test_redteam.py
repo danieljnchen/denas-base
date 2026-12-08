@@ -37,6 +37,7 @@ from denas_base.types import (
     TxnStatus,
     decode_history,
 )
+from denas_base.types.transaction import drop_line_paths
 from denas_base.util import (
     account_name_key,
     encode_pagination_cursor,
@@ -534,7 +535,7 @@ class TestTxnConcurrency:
         accts, _ = check_invariants(mgr, L)
         assert accts[books.id("Assets:Checking")].balance == 30
         assert accts[books.id("Assets:Savings")].balance == 0
-        h = mgr.get_transaction_history(ledger_id=L, txn_id=t.txn_id)
+        h = mgr.get_transaction(ledger_id=L, txn_id=t.txn_id, history=True).history
         assert [e.creator for e in h] == ["rt", "a", "b"]
 
     def test_stale_closed_account_on_delete(self, mgr, L, books,
@@ -602,13 +603,17 @@ class TestTxnConcurrency:
                                  payee=None, memo="m")
         d = mgr.delete_transaction(ledger_id=L, txn_id=t.txn_id,
                                    creator="del")
-        h = d.history_entries()
+        h = mgr.get_transaction(ledger_id=L, txn_id=t.txn_id,
+                                history=True).history
         assert [x.version for x in h] == [1, 2, 3]
         assert h[0].transaction["payee"] == "A"
         assert h[1].transaction["payee"] is None
         assert h[1].transaction["memo"] == "m"
         assert h[1].transaction["version"] == 2
-        assert h[1].transaction == e.snapshot()
+        # History read back names paths; the snapshot stored has ids only.
+        assert {**h[1].transaction,
+                "lines": drop_line_paths(h[1].transaction["lines"])} == \
+            e.snapshot()
         assert h[2].deleted and h[2].transaction is None
         assert h[2].creator == "del"
         assert d.creator == "rt"  # the Transaction's own creator stays

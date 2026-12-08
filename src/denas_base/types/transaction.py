@@ -9,6 +9,7 @@ from typing import ClassVar
 import msgspec
 
 from ..const import TXN_SK_PREFIX
+from ..errors import DDBInternalError
 from .base import BaseObject
 from .enums import TxnSource, TxnStatus
 
@@ -86,7 +87,9 @@ class Transaction(BaseObject):
     history is gzipped JSON (see HistoryEntry), stored binary on the row and
     left compressed in dumps; history_entries() decodes it. The indexes
     project every attribute, but listings drop history, so a Transaction
-    read from a listing has history None. DynamoDB's 400 KB item cap means a Transaction
+    read from a listing has history None. get_transaction(history=True)
+    returns it decoded, a list of HistoryEntry, so it reads as a list; that
+    form is for callers only and is refused by storage_builtins. DynamoDB's 400 KB item cap means a Transaction
     edited thousands of times would be refused; that is accepted.
     """
     KEY_ATTRS: ClassVar[MappingProxyType] = MappingProxyType({
@@ -117,7 +120,7 @@ class Transaction(BaseObject):
     payee: str | None = None
     memo: str | None = None
     tags: list[str] = msgspec.field(default_factory=list)
-    history: bytes | None = None
+    history: bytes | list[HistoryEntry] | None = None
 
     def index_membership(self):
         if self.status != TxnStatus.ACTIVE:
@@ -131,14 +134,18 @@ class Transaction(BaseObject):
         return self.status == TxnStatus.ACTIVE
 
     def storage_builtins(self):
+        if isinstance(self.history, list):
+            # Decoded for a caller, with paths in it; never written back.
+            raise DDBInternalError(
+                "A Transaction with decoded history can't be stored")
         builtins = super().storage_builtins()
         builtins["lines"] = drop_line_paths(builtins["lines"])
         return builtins
 
     def history_entries(self):
         """The decoded history, oldest first, or None if not loaded."""
-        if self.history is None:
-            return None
+        if self.history is None or isinstance(self.history, list):
+            return self.history
         return decode_history(self.history)
 
     def snapshot(self):
