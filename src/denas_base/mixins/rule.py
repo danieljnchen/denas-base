@@ -200,7 +200,8 @@ class RuleMixin:
     Every Rule returned to a caller has each template line's path filled in
     (AccountMixin.fill_line_paths), including the Rule in a CatchUpResult
     from create_rule and retry_rule. catch_up_rule and run_due_rules, which
-    only the daily job uses, don't spend the read.
+    only the daily job uses, don't spend the read. After a write, a failed
+    read leaves the paths None rather than failing the write.
     """
 
     def rule_sk(self, rule_id):
@@ -222,8 +223,9 @@ class RuleMixin:
         """
         validate_ledger_id(ledger_id)
         validate_id(rule_id, what="rule")
-        return self._with_template_paths(
-            self._get_rule(ledger_id, rule_id, consistent=False))
+        rule = self._get_rule(ledger_id, rule_id, consistent=False)
+        self.fill_line_paths(ledger_id, rule.template.lines)
+        return rule
 
     def list_rules(self, *, ledger_id, status=None, limit=50, cursor=None):
         """One page of a Ledger's Recurring Rules, by id (creation order).
@@ -268,14 +270,16 @@ class RuleMixin:
                                          for line in rule.template.lines])
         return rules, next_cursor
 
-    def _with_template_paths(self, rule):
-        """rule, with its template lines' paths filled in."""
-        self.fill_line_paths(rule.ledger_id, rule.template.lines)
+    def _with_written_paths(self, rule):
+        """A Rule just written, with its template lines' paths filled in, or
+        None if that read fails (see fill_written_line_paths)."""
+        self.fill_written_line_paths(rule.ledger_id, rule.template.lines)
         return rule
 
     def _with_result_paths(self, result):
-        """A CatchUpResult, with its Rule's template paths filled in."""
-        self._with_template_paths(result.rule)
+        """A CatchUpResult, with its Rule's template paths filled in as
+        _with_written_paths does."""
+        self._with_written_paths(result.rule)
         return result
 
     def create_rule(self, *, ledger_id, name, rrule, start_date, lines,
@@ -378,7 +382,7 @@ class RuleMixin:
             DDBVersionConflictError: if version is set and did not match
         """
         validate_name(name)
-        return self._with_template_paths(self._caller_rule_update(
+        return self._with_written_paths(self._caller_rule_update(
             ledger_id=ledger_id, rule_id=rule_id, version=version,
             set_attrs={"name": name}, what="rule rename"))
 
@@ -437,7 +441,7 @@ class RuleMixin:
             DDBRuleStatusError: if it is already ENDED
             DDBVersionConflictError: if version is set and did not match
         """
-        return self._with_template_paths(self._caller_rule_update(
+        return self._with_written_paths(self._caller_rule_update(
             ledger_id=ledger_id, rule_id=rule_id, version=version,
             set_attrs={"status": RuleStatus.ENDED},
             remove=["next_date", "last_error", "GSI1PK", "GSI1SK"],

@@ -299,6 +299,26 @@ class AccountMixin:
                 line.path = paths.get(line.account_id)
         return lines
 
+    def fill_written_line_paths(self, ledger_id, lines):
+        """fill_line_paths for the result of a write that has committed.
+
+        The write has already happened, so a failed read must not report it
+        as failed: every path is left None and the failure is logged, as for
+        _reread_account. Reads use fill_line_paths and let it raise, since
+        nothing was written.
+
+        Returns:
+            list[TxnLine]: lines
+        """
+        try:
+            return self.fill_line_paths(ledger_id, lines)
+        except Exception:
+            self.logger.warning("Can't fill in the paths of written lines",
+                                ledger_id=ledger_id, exc_info=True)
+            for line in lines:
+                line.path = None
+            return lines
+
     def _account_rows(self, ledger_id, *, consistent=False):
         items = self.query_all({
             "ConsistentRead": consistent,

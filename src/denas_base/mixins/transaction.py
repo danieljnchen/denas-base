@@ -79,7 +79,9 @@ class TransactionMixin:
 
     Every Transaction returned has each line's path filled in from one read
     of the Ledger's Accounts per call (AccountMixin.fill_line_paths); so do
-    the snapshots in get_transaction_history. Paths are never stored: a
+    the snapshots in get_transaction_history. After a write, a failed read
+    leaves the paths None rather than failing the write that committed
+    (fill_written_line_paths). Paths are never stored: a
     rename or move rewrites nothing that refers to the Account, so a stored
     path would go stale.
     """
@@ -332,7 +334,7 @@ class TransactionMixin:
             self._raise_for_account_failure(exc.failed, account_ids, 1)
             raise DDBInternalError("Transaction id collision") from exc
 
-        self.fill_line_paths(ledger_id, txn.lines)
+        self.fill_written_line_paths(ledger_id, txn.lines)
         return txn
 
     # ------------------------------------------------------------------
@@ -584,7 +586,7 @@ class TransactionMixin:
         txn = self._fenced_txn_write(ledger_id=ledger_id, txn_id=txn_id,
                                      version=version, plan=plan,
                                      what="transaction edit")
-        self.fill_line_paths(ledger_id, txn.lines)
+        self.fill_written_line_paths(ledger_id, txn.lines)
         return txn
 
     @retry_on_transaction_conflict()
@@ -630,7 +632,7 @@ class TransactionMixin:
         txn = self._fenced_txn_write(ledger_id=ledger_id, txn_id=txn_id,
                                      version=version, plan=plan,
                                      what="transaction delete")
-        self.fill_line_paths(ledger_id, txn.lines)
+        self.fill_written_line_paths(ledger_id, txn.lines)
         return txn
 
 

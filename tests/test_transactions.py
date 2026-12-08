@@ -15,6 +15,7 @@ from denas_base.const import MAX_TXN_LINES
 from denas_base.errors import (
     DDBAccountStatusError,
     DDBArgsError,
+    DDBInternalError,
     DDBMissingError,
     DDBTransactionConflictError,
     DDBTransactionStatusError,
@@ -718,3 +719,37 @@ class TestHistoryPaths:
         assert history[-1].transaction is None
         assert history[0].transaction["lines"][0]["path"] == \
             "Expenses:Groceries"
+
+
+class TestPathsAfterAWriteFailSoft:
+    @pytest.fixture
+    def paths_read_fails(self, mgr, monkeypatch):
+        def _fail(*args, **kwargs):
+            raise DDBInternalError("paths read failed")
+        monkeypatch.setattr(mgr, "account_paths", _fail)
+
+    def test_create_still_returns(self, mgr, L, new_txn, get_raw,
+                                  paths_read_fails):
+        txn = new_txn()
+        assert [line.path for line in txn.lines] == [None, None]
+        assert get_raw(txn.PK, txn.SK)["txn_id"] == {"S": txn.txn_id}
+
+    def test_edit_and_delete_still_return(self, mgr, L, new_txn, monkeypatch,
+                                          get_raw):
+        txn = new_txn()
+        monkeypatch.setattr(mgr, "account_paths",
+                            lambda *a, **k: 1 / 0)
+        edited = mgr.edit_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                      creator="t", payee="x")
+        assert [line.path for line in edited.lines] == [None, None]
+        deleted = mgr.delete_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                         creator="t")
+        assert deleted.status == TxnStatus.DELETED
+        assert get_raw(txn.PK, txn.SK)["status"] == {"S": "DELETED"}
+
+    def test_reads_still_raise(self, mgr, L, new_txn, paths_read_fails):
+        txn = new_txn()
+        with pytest.raises(DDBInternalError):
+            mgr.get_transaction(ledger_id=L, txn_id=txn.txn_id)
+        with pytest.raises(DDBInternalError):
+            mgr.list_transactions(ledger_id=L)

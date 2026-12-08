@@ -17,6 +17,7 @@ from denas_base.const import (
 from denas_base.errors import (
     DDBAccountStatusError,
     DDBArgsError,
+    DDBInternalError,
     DDBMissingError,
     DDBRuleStatusError,
     DDBVersionConflictError,
@@ -590,3 +591,32 @@ class TestListStatus:
     def test_bad_status(self, mgr, L, books, status):
         with pytest.raises(DDBArgsError):
             mgr.list_rules(ledger_id=L, status=status)
+
+
+class TestPathsAfterAWriteFailSoft:
+    @pytest.fixture
+    def paths_read_fails(self, mgr, monkeypatch):
+        def _fail(*args, **kwargs):
+            raise DDBInternalError("paths read failed")
+        monkeypatch.setattr(mgr, "account_paths", _fail)
+
+    def test_create_still_returns(self, mgr, L, new_rule, get_raw,
+                                  paths_read_fails):
+        result = new_rule(today=D(2026, 2, 1))
+        assert template_paths(result.rule) == [None, None]
+        assert len(result.txn_ids) == 2
+        raw = get_raw(result.rule.PK, result.rule.SK)
+        assert raw["rule_id"] == {"S": result.rule.rule_id}
+
+    def test_end_still_returns(self, mgr, L, new_rule, monkeypatch):
+        rule = new_rule().rule
+        monkeypatch.setattr(mgr, "account_paths", lambda *a, **k: 1 / 0)
+        ended = mgr.end_rule(ledger_id=L, rule_id=rule.rule_id)
+        assert ended.status == RuleStatus.ENDED
+        assert template_paths(ended) == [None, None]
+
+    def test_reads_still_raise(self, mgr, L, new_rule, monkeypatch):
+        rule = new_rule().rule
+        monkeypatch.setattr(mgr, "account_paths", lambda *a, **k: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            mgr.get_rule(ledger_id=L, rule_id=rule.rule_id)
