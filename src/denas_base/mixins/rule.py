@@ -301,7 +301,11 @@ class RuleMixin:
             rrule (str): RFC 5545 RRULE value, e.g. "FREQ=MONTHLY;BYMONTHDAY=1".
                 No DTSTART, COUNT or UNTIL.
             start_date (str or date): first possible occurrence
-            lines (list): as for create_transaction
+            lines (list): as for create_transaction, so one line may leave
+                out its amount, except that no line may be cleared. An
+                occurrence's lines are uncleared, since the bank can't have
+                seen a Transaction that doesn't exist yet, so there is no
+                cleared_accounts either.
             end_date (str or date or None): last possible occurrence
                 (inclusive)
             count (int or None): number of occurrences
@@ -327,8 +331,12 @@ class RuleMixin:
         validate_tags(tags)
 
         txn_lines = self._resolve_lines(ledger_id, lines)
+        if any(line.cleared for line in txn_lines):
+            raise DDBArgsError("A rule's lines can't be cleared; each "
+                               "occurrence starts uncleared")
         accounts = self._load_accounts(
             ledger_id, [line.account_id for line in txn_lines])
+        self.fill_balancing_amount(txn_lines, accounts)
         self.validate_lines(txn_lines, accounts)
         for account in accounts.values():
             if account.status != AccountStatus.OPEN:

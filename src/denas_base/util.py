@@ -32,6 +32,17 @@ from .const import (
 )
 from .errors import DDBArgsError, DDBTransactionConflictError
 
+
+class _Unset:
+    """Marks an update argument the caller left alone, so None can mean
+    "clear it"."""
+
+    def __repr__(self):
+        return "UNSET"
+
+
+UNSET = _Unset()
+
 # Characters a caller-supplied ledger_id may use. Excludes "#", the separator
 # every key is built on.
 LEDGER_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]+")

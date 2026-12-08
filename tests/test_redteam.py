@@ -37,6 +37,7 @@ from denas_base.types import (
     TxnStatus,
     decode_history,
 )
+from denas_base.types.transaction import drop_line_paths
 from denas_base.util import (
     account_name_key,
     encode_pagination_cursor,
@@ -277,9 +278,9 @@ class TestPathsAndNames:
             mgr.get_account(ledger_id=L, account="Assets:" + "x" * 1100)
 
     def test_rename_case_only_and_back(self, mgr, L, books):
-        mgr.rename_account(ledger_id=L, account="Assets:Checking",
+        mgr.update_account(ledger_id=L, account="Assets:Checking",
                            name="CHECKING", creator="rt")
-        mgr.rename_account(ledger_id=L, account="assets:checking",
+        mgr.update_account(ledger_id=L, account="assets:checking",
                            name="Chequing", creator="rt")
         with pytest.raises(DDBMissingError):
             mgr.resolve_account_id(L, "Assets:Checking")
@@ -296,7 +297,7 @@ class TestPathsAndNames:
             txn(mgr, L, (old.account_id, 1), ("Assets:Checking", -1))
         for op in (lambda: mgr.reopen_account(ledger_id=L,
                                               account=old.account_id),
-                   lambda: mgr.rename_account(ledger_id=L,
+                   lambda: mgr.update_account(ledger_id=L,
                                               account=old.account_id,
                                               name="Z", creator="rt"),
                    lambda: mgr.move_account(ledger_id=L,
@@ -309,7 +310,7 @@ class TestPathsAndNames:
                                              account=old.account_id),
                    lambda: mgr.update_account(ledger_id=L,
                                               account=old.account_id,
-                                              description="x"),
+                                              description="x", creator="tester"),
                    lambda: mgr.create_account(ledger_id=L,
                                               parent=old.account_id,
                                               name="kid", creator="rt")):
@@ -534,7 +535,7 @@ class TestTxnConcurrency:
         accts, _ = check_invariants(mgr, L)
         assert accts[books.id("Assets:Checking")].balance == 30
         assert accts[books.id("Assets:Savings")].balance == 0
-        h = mgr.get_transaction_history(ledger_id=L, txn_id=t.txn_id)
+        h = mgr.get_transaction(ledger_id=L, txn_id=t.txn_id, history=True).history
         assert [e.creator for e in h] == ["rt", "a", "b"]
 
     def test_stale_closed_account_on_delete(self, mgr, L, books,
@@ -602,13 +603,17 @@ class TestTxnConcurrency:
                                  payee=None, memo="m")
         d = mgr.delete_transaction(ledger_id=L, txn_id=t.txn_id,
                                    creator="del")
-        h = d.history_entries()
+        h = mgr.get_transaction(ledger_id=L, txn_id=t.txn_id,
+                                history=True).history
         assert [x.version for x in h] == [1, 2, 3]
         assert h[0].transaction["payee"] == "A"
         assert h[1].transaction["payee"] is None
         assert h[1].transaction["memo"] == "m"
         assert h[1].transaction["version"] == 2
-        assert h[1].transaction == e.snapshot()
+        # History read back names paths; the snapshot stored has ids only.
+        assert {**h[1].transaction,
+                "lines": drop_line_paths(h[1].transaction["lines"])} == \
+            e.snapshot()
         assert h[2].deleted and h[2].transaction is None
         assert h[2].creator == "del"
         assert d.creator == "rt"  # the Transaction's own creator stays
@@ -777,7 +782,7 @@ class TestAccountRulesStale:
     def test_top_level_rules(self, mgr, L, books):
         for ref in ("Assets", "assets", books.id("Assets")):
             with pytest.raises(DDBTopLevelAccountError):
-                mgr.rename_account(ledger_id=L, account=ref, name="X",
+                mgr.update_account(ledger_id=L, account=ref, name="X",
                                    creator="rt")
             with pytest.raises(DDBTopLevelAccountError):
                 mgr.move_account(ledger_id=L, account=ref,
@@ -786,7 +791,7 @@ class TestAccountRulesStale:
                 mgr.close_account(ledger_id=L, account=ref)
             with pytest.raises(DDBTopLevelAccountError):
                 mgr.delete_account(ledger_id=L, account=ref)
-        mgr.update_account(ledger_id=L, account="Assets", description="ok")
+        mgr.update_account(ledger_id=L, account="Assets", description="ok", creator="tester")
         with pytest.raises(DDBAccountMoveError):
             mgr.move_account(ledger_id=L, account="Assets:Checking",
                              new_parent="Liabilities", creator="rt")
@@ -840,7 +845,7 @@ class TestAccountRulesStale:
         # Exactly at the limit is fine: b29 ends up MAX_ACCOUNT_DEPTH deep.
         mgr.move_account(ledger_id=L, account=b[0], new_parent=a[0],
                          creator="rt")
-        got = mgr.rename_account(ledger_id=L, account=b[29], name="zz",
+        got = mgr.update_account(ledger_id=L, account=b[29], name="zz",
                                  creator="rt")
         assert len(got.path.split(":")) == MAX_ACCOUNT_DEPTH
         assert got.path.endswith(":b28:zz")
@@ -855,7 +860,7 @@ class TestAccountRulesStale:
             raise DDBCorruptedError("Account tree loops")
 
         monkeypatch.setattr(mgr, "account_ancestors", corrupted)
-        got = mgr.rename_account(ledger_id=L, account=acct.account_id,
+        got = mgr.update_account(ledger_id=L, account=acct.account_id,
                                  name="y", creator="rt")
         assert got.name == "y" and got.path is None
         assert mgr.get_account_row(L, acct.account_id).name == "y"
@@ -917,7 +922,7 @@ class TestFuzz:
                                      new_parent=rng.choice(live).account_id,
                                      creator="f")
                 elif op == "rename" and nontop:
-                    mgr.rename_account(ledger_id=L,
+                    mgr.update_account(ledger_id=L,
                                        account=rng.choice(nontop).account_id,
                                        name=rng.choice(["p", "P", "q", "Q"]),
                                        creator="f")

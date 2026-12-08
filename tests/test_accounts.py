@@ -200,7 +200,7 @@ class TestBalanceAndTotal:
 
 class TestRename:
     def test_swaps_markers(self, mgr, L, books, scan_all, account):
-        renamed = mgr.rename_account(ledger_id=L, account="Assets:Checking",
+        renamed = mgr.update_account(ledger_id=L, account="Assets:Checking",
                                      name="Chase", creator="tester")
         assert renamed.path == "Assets:Chase"
         assert renamed.version == 2
@@ -214,7 +214,7 @@ class TestRename:
         create(mgr, L, "Assets:Checking")
 
     def test_descendant_paths_follow(self, mgr, L, books, account):
-        mgr.rename_account(ledger_id=L, account="Expenses:Groceries",
+        mgr.update_account(ledger_id=L, account="Expenses:Groceries",
                            name="Food", creator="tester")
         assert account(books.id("Expenses:Groceries:Costco")).path == \
             "Expenses:Food:Costco"
@@ -222,37 +222,37 @@ class TestRename:
     def test_case_only_change_keeps_the_marker(self, mgr, L, books,
                                                scan_all):
         before = marker_sks(scan_all)
-        renamed = mgr.rename_account(ledger_id=L, account="Assets:Checking",
+        renamed = mgr.update_account(ledger_id=L, account="Assets:Checking",
                                      name="CHECKING", creator="tester")
         assert renamed.name == "CHECKING"
         assert marker_sks(scan_all) == before
 
     def test_same_name_is_a_no_op(self, mgr, L, books):
-        same = mgr.rename_account(ledger_id=L, account="Assets:Checking",
+        same = mgr.update_account(ledger_id=L, account="Assets:Checking",
                                   name="Checking", creator="tester")
         assert same.version == 1
 
     def test_name_taken(self, mgr, L, books):
         with pytest.raises(DDBExistsError):
-            mgr.rename_account(ledger_id=L, account="Assets:Checking",
+            mgr.update_account(ledger_id=L, account="Assets:Checking",
                                name="savings", creator="tester")
 
     def test_top_level_refused(self, mgr, L, books):
         with pytest.raises(DDBTopLevelAccountError):
-            mgr.rename_account(ledger_id=L, account="Assets", name="Stuff",
+            mgr.update_account(ledger_id=L, account="Assets", name="Stuff",
                                creator="tester")
 
     def test_closed_accounts_can_be_renamed(self, mgr, L, books):
         mgr.close_account(ledger_id=L, account="Assets:Savings")
-        assert mgr.rename_account(ledger_id=L, account="Assets:Savings",
+        assert mgr.update_account(ledger_id=L, account="Assets:Savings",
                                   name="Old Savings",
                                   creator="tester").status == "CLOSED"
 
     def test_version_conflict(self, mgr, L, books):
         mgr.update_account(ledger_id=L, account="Assets:Checking",
-                           description="x")
+                           description="x", creator="tester")
         with pytest.raises(DDBVersionConflictError):
-            mgr.rename_account(ledger_id=L, account="Assets:Checking",
+            mgr.update_account(ledger_id=L, account="Assets:Checking",
                                name="Chase", creator="tester", version=1)
 
     def test_stale_read_is_retried(self, mgr, L, books, monkeypatch, account):
@@ -260,7 +260,7 @@ class TestRename:
         # the fence fails, DENAS re-reads consistently and succeeds.
         account_id = books.id("Assets:Checking")
         stale = mgr.get_account_row(L, account_id)
-        mgr.update_account(ledger_id=L, account=account_id, description="x")
+        mgr.update_account(ledger_id=L, account=account_id, description="x", creator="tester")
         real = mgr.get_account_row
         reads = []
 
@@ -271,7 +271,7 @@ class TestRename:
             return real(ledger_id, aid, consistent=consistent)
 
         monkeypatch.setattr(mgr, "get_account_row", first_stale)
-        renamed = mgr.rename_account(ledger_id=L, account=account_id,
+        renamed = mgr.update_account(ledger_id=L, account=account_id,
                                      name="Chase", creator="tester")
         assert renamed.version == 3
         assert reads[1] is True
@@ -524,13 +524,13 @@ class TestDelete:
             lambda: mgr.reopen_account(ledger_id=L, account=account_id),
             lambda: mgr.close_account(ledger_id=L, account=account_id),
             lambda: mgr.delete_account(ledger_id=L, account=account_id),
-            lambda: mgr.rename_account(ledger_id=L, account=account_id,
+            lambda: mgr.update_account(ledger_id=L, account=account_id,
                                        name="x", creator="t"),
             lambda: mgr.move_account(ledger_id=L, account=account_id,
                                      new_parent="Assets:Checking",
                                      creator="t"),
             lambda: mgr.update_account(ledger_id=L, account=account_id,
-                                       description="x"),
+                                       description="x", creator="tester"),
         ):
             with pytest.raises(DDBAccountStatusError):
                 op()
@@ -559,14 +559,69 @@ class TestParentWritesNeverUpsert:
 class TestUpdateAccount:
     def test_description(self, mgr, L, books):
         updated = mgr.update_account(ledger_id=L, account="Assets:Checking",
-                                     description="Chase ...1234")
+                                     description="Chase ...1234", creator="tester")
         assert updated.description == "Chase ...1234"
         cleared = mgr.update_account(ledger_id=L, account="Assets:Checking",
-                                     description=None, version=2)
+                                     description=None, version=2, creator="tester")
         assert cleared.description is None and cleared.version == 3
 
     def test_top_level_description_is_allowed(self, mgr, L, books):
-        mgr.update_account(ledger_id=L, account="Assets", description="x")
+        mgr.update_account(ledger_id=L, account="Assets", description="x", creator="tester")
+
+
+class TestUpdateNameAndDescription:
+    def test_both_in_one_write(self, mgr, L, books, monkeypatch, scan_all):
+        writes = []
+        real = mgr.transact
+        monkeypatch.setattr(mgr, "transact",
+                            lambda items, **k: (writes.append(items),
+                                                real(items, **k))[1])
+        updated = mgr.update_account(ledger_id=L, account="Assets:Checking",
+                                     name="Chase", description="...1234",
+                                     creator="tester")
+        assert (updated.path, updated.description, updated.version) == (
+            "Assets:Chase", "...1234", 2)
+        assert len(writes) == 1
+        assert f"300#ACCOUNTNAME#{books.id('Assets')}#chase" in marker_sks(
+            scan_all)
+
+    def test_failed_rename_leaves_the_description(self, mgr, L, books,
+                                                  account):
+        with pytest.raises(DDBExistsError):
+            mgr.update_account(ledger_id=L, account="Assets:Checking",
+                               name="savings", description="new",
+                               creator="tester")
+        checking = account("Assets:Checking")
+        assert (checking.description, checking.version) == (None, 1)
+
+    def test_same_name_writes_only_the_description(self, mgr, L, books,
+                                                   scan_all):
+        before = marker_sks(scan_all)
+        updated = mgr.update_account(ledger_id=L, account="Assets:Checking",
+                                     name="Checking", description="x",
+                                     creator="tester")
+        assert (updated.description, updated.version) == ("x", 2)
+        assert marker_sks(scan_all) == before
+
+    def test_needs_a_name_or_a_description(self, mgr, L, books):
+        with pytest.raises(DDBArgsError):
+            mgr.update_account(ledger_id=L, account="Assets:Checking",
+                               creator="tester")
+
+    def test_creator_is_validated(self, mgr, L, books):
+        with pytest.raises(DDBArgsError):
+            mgr.update_account(ledger_id=L, account="Assets:Checking",
+                               description="x", creator="")
+
+    def test_top_level_name_refused_with_its_description(self, mgr, L, books,
+                                                         account):
+        with pytest.raises(DDBTopLevelAccountError):
+            mgr.update_account(ledger_id=L, account="Assets", name="Stuff",
+                               description="x", creator="tester")
+        assert account("Assets").description is None
+
+    def test_rename_account_is_gone(self, mgr):
+        assert not hasattr(mgr, "rename_account")
 
 
 class TestListFilters:

@@ -132,7 +132,8 @@ class TestCreate:
     def test_occurrence_fields(self, mgr, L, new_rule):
         result = new_rule(today=D(2026, 1, 1), payee="Acme", memo="pay",
                           tags=["salary"])
-        txn = mgr.get_transaction(ledger_id=L, txn_id=result.txn_ids[0])
+        txn = mgr.get_transaction(ledger_id=L, txn_id=result.txn_ids[0],
+                                  history=True)
         assert txn.source == TxnSource.RECURRING
         assert txn.rule_id == result.rule.rule_id
         assert txn.txn_date == "2026-01-01"
@@ -536,7 +537,7 @@ class TestTemplatePaths:
 
     def test_paths_are_current(self, mgr, L, new_rule):
         rule = new_rule().rule
-        mgr.rename_account(ledger_id=L, account="Income:Salary",
+        mgr.update_account(ledger_id=L, account="Income:Salary",
                            name="Wages", creator="t")
         assert template_paths(mgr.get_rule(
             ledger_id=L, rule_id=rule.rule_id)) == [
@@ -620,3 +621,32 @@ class TestPathsAfterAWriteFailSoft:
         monkeypatch.setattr(mgr, "account_paths", lambda *a, **k: 1 / 0)
         with pytest.raises(ZeroDivisionError):
             mgr.get_rule(ledger_id=L, rule_id=rule.rule_id)
+
+
+class TestTemplateLines:
+    def test_one_line_may_leave_out_its_amount(self, mgr, L, new_rule,
+                                               get_raw):
+        result = new_rule(today=D(2026, 1, 1),
+                          lines=[{"account": "Liabilities:Visa",
+                                  "amount": -50000},
+                                 {"account": "Assets:Checking"}])
+        assert [line.amount for line in result.rule.template.lines] == [
+            -50000, -50000]
+        raw = get_raw(result.rule.PK, result.rule.SK)
+        assert raw["template"]["M"]["lines"]["L"][1]["M"]["amount"] == {
+            "N": "-50000"}
+        txn = mgr.get_transaction(ledger_id=L, txn_id=result.txn_ids[0])
+        assert [line.amount for line in txn.lines] == [-50000, -50000]
+
+    def test_a_zero_amount_is_refused(self, new_rule):
+        with pytest.raises(DDBArgsError):
+            new_rule(lines=[*PAYCHECK, {"account": "Liabilities:Visa"}])
+
+    def test_no_line_may_be_cleared(self, mgr, L, new_rule):
+        with pytest.raises(DDBArgsError, match="uncleared"):
+            new_rule(lines=[{**PAYCHECK[0], "cleared": True}, PAYCHECK[1]])
+        assert mgr.list_rules(ledger_id=L)[0] == []
+
+    def test_no_cleared_accounts(self, new_rule):
+        with pytest.raises(TypeError):
+            new_rule(cleared_accounts=["Assets:Checking"])

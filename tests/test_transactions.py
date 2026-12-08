@@ -99,7 +99,7 @@ class TestCreate:
 
     def test_history_starts_with_the_create(self, mgr, L, new_txn):
         txn = new_txn()
-        history = mgr.get_transaction_history(ledger_id=L, txn_id=txn.txn_id)
+        history = mgr.get_transaction(ledger_id=L, txn_id=txn.txn_id, history=True).history
         assert len(history) == 1
         assert history[0].version == 1 and history[0].creator == "tester"
         assert history[0].transaction["lines"][0]["amount"] == 8000
@@ -338,7 +338,7 @@ class TestEdit:
                              payee="Costco")
         mgr.edit_transaction(ledger_id=L, txn_id=txn.txn_id, creator="b",
                              memo="weekly")
-        history = mgr.get_transaction_history(ledger_id=L, txn_id=txn.txn_id)
+        history = mgr.get_transaction(ledger_id=L, txn_id=txn.txn_id, history=True).history
         assert [(h.version, h.creator) for h in history] == [
             (1, "tester"), (2, "a"), (3, "b")]
         assert history[2].transaction["payee"] == "Costco"
@@ -561,7 +561,7 @@ class TestDelete:
         txn = new_txn()
         mgr.delete_transaction(ledger_id=L, txn_id=txn.txn_id,
                                creator="remover")
-        history = mgr.get_transaction_history(ledger_id=L, txn_id=txn.txn_id)
+        history = mgr.get_transaction(ledger_id=L, txn_id=txn.txn_id, history=True).history
         assert history[-1].deleted is True
         assert history[-1].transaction is None
         assert history[-1].creator == "remover"
@@ -626,7 +626,7 @@ class TestLinePaths:
 
     def test_paths_are_current(self, mgr, L, new_txn):
         txn = new_txn()
-        mgr.rename_account(ledger_id=L, account="Expenses:Groceries",
+        mgr.update_account(ledger_id=L, account="Expenses:Groceries",
                            name="Food", creator="t")
         assert line_paths(mgr.get_transaction(
             ledger_id=L, txn_id=txn.txn_id))[0] == ("Expenses:Food", 8000)
@@ -688,9 +688,9 @@ class TestHistoryPaths:
         txn = new_txn()
         mgr.edit_transaction(ledger_id=L, txn_id=txn.txn_id, creator="t",
                              payee="x")
-        mgr.rename_account(ledger_id=L, account="Liabilities:Visa",
+        mgr.update_account(ledger_id=L, account="Liabilities:Visa",
                            name="Amex", creator="t")
-        history = mgr.get_transaction_history(ledger_id=L, txn_id=txn.txn_id)
+        history = mgr.get_transaction(ledger_id=L, txn_id=txn.txn_id, history=True).history
         for entry in history:
             assert [list(line.items()) for line in
                     entry.transaction["lines"]] == [
@@ -708,14 +708,14 @@ class TestHistoryPaths:
             lines=lines(("Assets:Checking", -100),
                         ("Expenses:Groceries", 100)))
         mgr.delete_account(ledger_id=L, account="Assets:Savings")
-        history = mgr.get_transaction_history(ledger_id=L, txn_id=txn.txn_id)
+        history = mgr.get_transaction(ledger_id=L, txn_id=txn.txn_id, history=True).history
         assert [line["path"] for line in history[0].transaction["lines"]] == [
             None, "Assets:Checking"]
 
     def test_delete_entry_stays_empty(self, mgr, L, new_txn):
         txn = new_txn()
         mgr.delete_transaction(ledger_id=L, txn_id=txn.txn_id, creator="t")
-        history = mgr.get_transaction_history(ledger_id=L, txn_id=txn.txn_id)
+        history = mgr.get_transaction(ledger_id=L, txn_id=txn.txn_id, history=True).history
         assert history[-1].transaction is None
         assert history[0].transaction["lines"][0]["path"] == \
             "Expenses:Groceries"
@@ -753,3 +753,348 @@ class TestPathsAfterAWriteFailSoft:
             mgr.get_transaction(ledger_id=L, txn_id=txn.txn_id)
         with pytest.raises(DDBInternalError):
             mgr.list_transactions(ledger_id=L)
+
+
+def no_amount(account):
+    return {"account": account}
+
+
+class TestBalancingAmount:
+    @pytest.mark.parametrize("given, missing, expected", [
+        (("Expenses:Groceries", 8000), "Liabilities:Visa", 8000),
+        (("Assets:Checking", 250000), "Equity:Opening Balances", 250000),
+        (("Expenses:Groceries", 100), "Assets:Checking", -100),
+        (("Assets:Checking", -100), "Assets:Savings", 100),
+        (("Income:Salary", 300000), "Assets:Checking", 300000),
+    ])
+    def test_fills_the_amount_that_balances(self, mgr, L, books, get_raw,
+                                            given, missing, expected):
+        txn = mgr.create_transaction(
+            ledger_id=L, txn_date="2026-01-05", creator="tester",
+            lines=[*lines(given), no_amount(missing)])
+        assert line_paths(txn) == [given, (missing, expected)]
+        raw = get_raw(txn.PK, txn.SK)
+        assert raw["lines"]["L"][1]["M"]["amount"] == {"N": str(expected)}
+
+    def test_any_line_may_be_the_one(self, mgr, L, books):
+        txn = mgr.create_transaction(
+            ledger_id=L, txn_date="2026-01-05", creator="tester",
+            lines=[no_amount("Liabilities:Visa"),
+                   *lines(("Expenses:Groceries", 50),
+                          ("Expenses:Groceries:Costco", 25))])
+        assert txn.lines[0].amount == 75
+
+    def test_at_most_one_line_without_an_amount(self, mgr, L, books):
+        with pytest.raises(DDBArgsError):
+            mgr.create_transaction(
+                ledger_id=L, txn_date="2026-01-05", creator="tester",
+                lines=[*lines(("Expenses:Groceries", 50)),
+                       no_amount("Liabilities:Visa"),
+                       no_amount("Assets:Checking")])
+
+    def test_a_zero_amount_is_refused(self, mgr, L, books):
+        with pytest.raises(DDBArgsError, match="would be 0"):
+            mgr.create_transaction(
+                ledger_id=L, txn_date="2026-01-05", creator="tester",
+                lines=[*lines(("Assets:Checking", -100),
+                              ("Assets:Savings", 100)),
+                       no_amount("Liabilities:Visa")])
+
+    def test_explicit_none_is_still_refused(self, mgr, L, books):
+        with pytest.raises(DDBArgsError):
+            mgr.create_transaction(
+                ledger_id=L, txn_date="2026-01-05", creator="tester",
+                lines=[*lines(("Expenses:Groceries", 50)),
+                       {"account": "Liabilities:Visa", "amount": None}])
+
+    def test_edit(self, mgr, L, new_txn, account):
+        txn = new_txn()
+        edited = mgr.edit_transaction(
+            ledger_id=L, txn_id=txn.txn_id, creator="t",
+            lines=[*lines(("Expenses:Groceries", 9000)),
+                   no_amount("Liabilities:Visa")])
+        assert line_paths(edited)[1] == ("Liabilities:Visa", 9000)
+        assert account("Liabilities:Visa").balance == 9000
+
+    def test_edit_retried_from_a_stale_read_fills_it_again(
+            self, mgr, L, new_txn, monkeypatch, account):
+        txn = new_txn()
+        stale = mgr._get_txn(L, txn.txn_id, consistent=True)
+        mgr.edit_transaction(ledger_id=L, txn_id=txn.txn_id, creator="a",
+                             payee="x")
+        real = mgr._get_txn
+        reads = []
+
+        def first_stale(ledger_id, txn_id, *, consistent):
+            reads.append(consistent)
+            if len(reads) == 1:
+                return stale
+            return real(ledger_id, txn_id, consistent=consistent)
+
+        monkeypatch.setattr(mgr, "_get_txn", first_stale)
+        edited = mgr.edit_transaction(
+            ledger_id=L, txn_id=txn.txn_id, creator="b",
+            lines=[*lines(("Expenses:Groceries", 7000)),
+                   no_amount("Liabilities:Visa")])
+        assert reads == [False, True]
+        assert line_paths(edited)[1] == ("Liabilities:Visa", 7000)
+        assert account("Liabilities:Visa").balance == 7000
+
+
+class TestClearedAccounts:
+    def test_create(self, mgr, L, books):
+        txn = mgr.create_transaction(
+            ledger_id=L, txn_date="2026-01-05", creator="tester",
+            lines=GROCERIES, cleared_accounts=[books.id("Liabilities:Visa")])
+        assert [ln.cleared for ln in txn.lines] == [False, True]
+
+    def test_marks_every_line_on_the_account(self, mgr, L, books):
+        txn = mgr.create_transaction(
+            ledger_id=L, txn_date="2026-01-05", creator="tester",
+            lines=[*lines(("Expenses:Groceries", 50),
+                          ("Expenses:Groceries", 25)),
+                   no_amount("Liabilities:Visa")],
+            cleared_accounts=["expenses:groceries"])
+        assert [ln.cleared for ln in txn.lines] == [True, True, False]
+
+    def test_account_without_a_line(self, mgr, L, books):
+        with pytest.raises(DDBArgsError, match="no line on Assets:Checking"):
+            mgr.create_transaction(
+                ledger_id=L, txn_date="2026-01-05", creator="tester",
+                lines=GROCERIES, cleared_accounts=["Assets:Checking"])
+
+    def test_must_be_a_list(self, mgr, L, books):
+        with pytest.raises(DDBArgsError):
+            mgr.create_transaction(
+                ledger_id=L, txn_date="2026-01-05", creator="tester",
+                lines=GROCERIES, cleared_accounts="Liabilities:Visa")
+
+    def test_unknown_account(self, mgr, L, books):
+        with pytest.raises(DDBMissingError):
+            mgr.create_transaction(
+                ledger_id=L, txn_date="2026-01-05", creator="tester",
+                lines=GROCERIES, cleared_accounts=["Assets:Nope"])
+
+    def test_edit_with_lines(self, mgr, L, new_txn):
+        txn = new_txn()
+        edited = mgr.edit_transaction(
+            ledger_id=L, txn_id=txn.txn_id, creator="t", lines=GROCERIES,
+            cleared_accounts=["Expenses:Groceries"])
+        assert [ln.cleared for ln in edited.lines] == [True, False]
+
+    def test_edit_without_lines_is_refused(self, mgr, L, new_txn):
+        txn = new_txn()
+        with pytest.raises(DDBArgsError, match="clear_transaction"):
+            mgr.edit_transaction(ledger_id=L, txn_id=txn.txn_id, creator="t",
+                                 cleared_accounts=["Expenses:Groceries"])
+
+
+def cleared(txn):
+    return [ln.cleared for ln in txn.lines]
+
+
+class TestClear:
+    def test_one_account(self, mgr, L, new_txn, account):
+        txn = new_txn()
+        result = mgr.clear_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                       creator="rec",
+                                       account="Liabilities:Visa")
+        assert cleared(result) == [False, True]
+        assert result.version == 2 and result.history is None
+        assert line_paths(result) == GROCERY_PATHS
+        assert balances(account, "Expenses:Groceries", "Liabilities:Visa") \
+            == [8000, 8000]
+        history = mgr.get_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                      history=True).history
+        assert history[-1].creator == "rec" and history[-1].version == 2
+        assert history[-1].transaction["lines"][1]["cleared"] is True
+
+    def test_every_line_and_undo(self, mgr, L, new_txn, books):
+        txn = new_txn()
+        assert cleared(mgr.clear_transaction(
+            ledger_id=L, txn_id=txn.txn_id, creator="rec")) == [True, True]
+        assert cleared(mgr.clear_transaction(
+            ledger_id=L, txn_id=txn.txn_id, creator="rec",
+            account=books.id("Expenses:Groceries"),
+            cleared=False)) == [False, True]
+
+    def test_already_so_is_a_no_op(self, mgr, L, new_txn):
+        txn = new_txn()
+        result = mgr.clear_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                       creator="rec", cleared=False)
+        assert result.version == 1 and cleared(result) == [False, False]
+        assert result.history is None
+        assert line_paths(result) == GROCERY_PATHS
+
+    def test_on_a_closed_account(self, mgr, L, new_txn, account):
+        txn = new_txn([("Expenses:Groceries:Costco", 100),
+                       ("Liabilities:Visa", 100)])
+        mgr.close_account(ledger_id=L, account="Expenses:Groceries:Costco")
+        result = mgr.clear_transaction(
+            ledger_id=L, txn_id=txn.txn_id, creator="rec",
+            account="Expenses:Groceries:Costco")
+        assert cleared(result) == [True, False]
+        assert account("Expenses:Groceries:Costco").balance == 100
+
+    def test_account_without_a_line(self, mgr, L, new_txn):
+        txn = new_txn()
+        with pytest.raises(DDBArgsError, match="no line"):
+            mgr.clear_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                  creator="rec", account="Assets:Checking")
+
+    def test_unknown_account(self, mgr, L, new_txn):
+        txn = new_txn()
+        with pytest.raises(DDBMissingError):
+            mgr.clear_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                  creator="rec", account="Assets:Nope")
+
+    @pytest.mark.parametrize("value", [None, 1, "yes"])
+    def test_cleared_must_be_a_boolean(self, mgr, L, new_txn, value):
+        txn = new_txn()
+        with pytest.raises(DDBArgsError):
+            mgr.clear_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                  creator="rec", cleared=value)
+
+    def test_deleted(self, mgr, L, new_txn):
+        txn = new_txn()
+        mgr.delete_transaction(ledger_id=L, txn_id=txn.txn_id, creator="t")
+        with pytest.raises(DDBTransactionStatusError):
+            mgr.clear_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                  creator="rec")
+
+    def test_missing(self, mgr, L, books):
+        with pytest.raises(DDBMissingError):
+            mgr.clear_transaction(ledger_id=L, txn_id=gen_id(),
+                                  creator="rec")
+
+    def test_fenced_on_a_given_version(self, mgr, L, new_txn):
+        txn = new_txn()
+        mgr.edit_transaction(ledger_id=L, txn_id=txn.txn_id, creator="t",
+                             payee="x")
+        with pytest.raises(DDBVersionConflictError):
+            mgr.clear_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                  creator="rec", version=1)
+        assert cleared(mgr.clear_transaction(
+            ledger_id=L, txn_id=txn.txn_id, creator="rec",
+            version=2)) == [True, True]
+
+    def test_stale_read_is_retried(self, mgr, L, new_txn, monkeypatch):
+        # Changed after DENAS read it: the fence fails, DENAS re-reads
+        # consistently and clears the newer version, keeping its edit.
+        txn = new_txn()
+        stale = mgr._get_txn(L, txn.txn_id, consistent=True)
+        mgr.edit_transaction(ledger_id=L, txn_id=txn.txn_id, creator="a",
+                             payee="x")
+        real = mgr._get_txn
+        reads = []
+
+        def first_stale(ledger_id, txn_id, *, consistent):
+            reads.append(consistent)
+            if len(reads) == 1:
+                return stale
+            return real(ledger_id, txn_id, consistent=consistent)
+
+        monkeypatch.setattr(mgr, "_get_txn", first_stale)
+        result = mgr.clear_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                       creator="rec")
+        assert reads == [False, True]
+        assert (result.version, result.payee) == (3, "x")
+        assert cleared(result) == [True, True]
+
+    def test_gives_up_if_it_keeps_changing(self, mgr, L, new_txn,
+                                           monkeypatch):
+        txn = new_txn()
+        stale = mgr._get_txn(L, txn.txn_id, consistent=True)
+        mgr.edit_transaction(ledger_id=L, txn_id=txn.txn_id, creator="a",
+                             payee="x")
+        monkeypatch.setattr(mgr, "_get_txn", lambda *a, **k: stale)
+        with pytest.raises(DDBVersionConflictError):
+            mgr.clear_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                  creator="rec")
+
+    def test_paths_fail_soft_after_the_write(self, mgr, L, new_txn,
+                                             monkeypatch, get_raw):
+        txn = new_txn()
+        monkeypatch.setattr(mgr, "account_paths", lambda *a, **k: 1 / 0)
+        result = mgr.clear_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                       creator="rec")
+        assert [ln.path for ln in result.lines] == [None, None]
+        assert get_raw(txn.PK, txn.SK)["version"] == {"N": "2"}
+
+
+STORED_TXN_ATTRS = {"PK", "SK", "GSI1PK", "GSI1SK", "type", "type_version",
+                    "creator", "created_at", "updated_at", "version",
+                    "ledger_id", "txn_id", "txn_date", "lines", "source",
+                    "rule_id", "status", "needs_review", "payee", "memo",
+                    "tags", "history"}
+
+
+class TestGetWithHistory:
+    def test_no_history_by_default(self, mgr, L, new_txn):
+        txn = new_txn()
+        got = mgr.get_transaction(ledger_id=L, txn_id=txn.txn_id)
+        assert got.history is None
+        assert got.public_dict()["history"] is None
+        assert line_paths(got) == GROCERY_PATHS
+
+    def test_history_is_a_readable_list(self, mgr, L, new_txn, books):
+        txn = new_txn()
+        mgr.clear_transaction(ledger_id=L, txn_id=txn.txn_id, creator="rec")
+        got = mgr.get_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                  history=True)
+        assert line_paths(got) == GROCERY_PATHS
+        public = msgspec.to_builtins(got.public_dict())
+        assert [h["version"] for h in public["history"]] == [1, 2]
+        assert public["history"][1]["creator"] == "rec"
+        assert public["history"][0]["transaction"]["lines"][0] == {
+            "account_id": books.id("Expenses:Groceries"),
+            "path": "Expenses:Groceries", "amount": 8000, "cleared": False}
+        msgspec.json.encode(public)
+
+    def test_one_account_read_for_lines_and_history(self, mgr, L, new_txn,
+                                                    monkeypatch):
+        txn = new_txn()
+        mgr.edit_transaction(ledger_id=L, txn_id=txn.txn_id, creator="t",
+                             payee="x")
+        reads = []
+        real = mgr._account_rows
+        monkeypatch.setattr(mgr, "_account_rows",
+                            lambda *a, **k: (reads.append(a), real(*a, **k))[1])
+        mgr.get_transaction(ledger_id=L, txn_id=txn.txn_id, history=True)
+        assert len(reads) == 1
+
+    def test_decoded_history_is_never_stored(self, mgr, L, new_txn):
+        txn = new_txn()
+        got = mgr.get_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                  history=True)
+        with pytest.raises(DDBInternalError):
+            got.serialize()
+
+    def test_history_must_be_a_boolean(self, mgr, L, new_txn):
+        txn = new_txn()
+        with pytest.raises(DDBArgsError):
+            mgr.get_transaction(ledger_id=L, txn_id=txn.txn_id, history=1)
+
+    def test_write_results_have_no_history(self, mgr, L, new_txn):
+        txn = new_txn()
+        assert txn.history is None
+        assert mgr.edit_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                    creator="t", payee="x").history is None
+        assert mgr.delete_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                      creator="t").history is None
+
+    def test_get_transaction_history_is_gone(self, mgr):
+        assert not hasattr(mgr, "get_transaction_history")
+
+    def test_stored_row_keeps_its_shape(self, mgr, L, new_txn, get_raw):
+        txn = new_txn()
+        mgr.clear_transaction(ledger_id=L, txn_id=txn.txn_id, creator="rec")
+        mgr.get_transaction(ledger_id=L, txn_id=txn.txn_id, history=True)
+        raw = get_raw(txn.PK, txn.SK)
+        assert set(raw) == STORED_TXN_ATTRS
+        assert set(raw["history"]) == {"B"}
+        for line in raw["lines"]["L"]:
+            assert set(line["M"]) == {"account_id", "amount", "cleared"}
+        for entry in json.loads(gzip.decompress(raw["history"]["B"])):
+            for line in entry["transaction"]["lines"]:
+                assert set(line) == {"account_id", "amount", "cleared"}

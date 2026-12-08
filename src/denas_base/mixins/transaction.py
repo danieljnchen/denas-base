@@ -4,6 +4,8 @@
 
 from collections import Counter
 
+import msgspec
+
 from ..const import (
     GSI1_INDEX_NAME,
     GSI2_INDEX_NAME,
@@ -32,6 +34,7 @@ from ..types import (
     encode_history,
 )
 from ..util import (
+    UNSET,
     gen_id,
     isotime,
     parse_date,
@@ -44,17 +47,6 @@ from ..util import (
     validate_payee,
     validate_tags,
 )
-
-
-class _Unset:
-    """Marks an edit argument the caller left alone, so None can mean
-    "clear it"."""
-
-    def __repr__(self):
-        return "UNSET"
-
-
-UNSET = _Unset()
 
 
 class TransactionMixin:
@@ -79,11 +71,15 @@ class TransactionMixin:
 
     Every Transaction returned has each line's path filled in from one read
     of the Ledger's Accounts per call (AccountMixin.fill_line_paths); so do
-    the snapshots in get_transaction_history. After a write, a failed read
-    leaves the paths None rather than failing the write that committed
-    (fill_written_line_paths). Paths are never stored: a
-    rename or move rewrites nothing that refers to the Account, so a stored
-    path would go stale.
+    the snapshots in get_transaction(history=True). After a write, a failed
+    read leaves the paths None rather than failing the write that committed
+    (fill_written_line_paths). Paths are never stored: a rename or move
+    rewrites nothing that refers to the Account, so a stored path would go
+    stale.
+
+    A Transaction returned carries its history only from
+    get_transaction(history=True), decoded; everything else returns it with
+    history None, as a listing does.
     """
 
     def txn_sk(self, txn_id):
@@ -99,8 +95,14 @@ class TransactionMixin:
         Each line is a TxnLine or a dict with "account" (an id or a path) or
         "account_id", "amount", and optionally "cleared" (default False).
 
+        At most one line may leave amount out (an explicit None is still
+        refused, as a likely bug in the caller); its TxnLine has
+        amount None until fill_balancing_amount sets it, which needs the
+        Accounts' types.
+
         Raises:
-            DDBArgsError: if a line is malformed or an amount invalid
+            DDBArgsError: if a line is malformed, an amount invalid, or more
+                than one line has no amount
             DDBMissingError: if an account path does not resolve
         """
         if not isinstance(lines, list):
@@ -128,7 +130,10 @@ class TransactionMixin:
                 resolved[ref] = self.resolve_account_id(ledger_id, ref)
 
             amount = line.get("amount")
-            validate_amount(amount)
+            if "amount" in line:
+                validate_amount(amount)
+            elif any(ln.amount is None for ln in out):
+                raise DDBArgsError("At most one line may leave out its amount")
             cleared = line.get("cleared", False)
             if not isinstance(cleared, bool):
                 raise DDBArgsError("cleared must be a boolean")
@@ -136,6 +141,20 @@ class TransactionMixin:
             out.append(TxnLine(account_id=resolved[ref], amount=amount,
                                cleared=cleared))
         return out
+
+    def _resolve_account_refs(self, ledger_id, refs, *, what):
+        """The ids a list of Account refs (ids or paths) name.
+
+        Returns:
+            dict: account_id -> the ref as given, for messages
+
+        Raises:
+            DDBArgsError: if refs is not a list, or a ref is malformed
+            DDBMissingError: if a path does not resolve
+        """
+        if not isinstance(refs, list):
+            raise DDBArgsError(f"{what} must be a list of accounts")
+        return {self.resolve_account_id(ledger_id, ref): ref for ref in refs}
 
     def _load_accounts(self, ledger_id, account_ids):
         """The Account rows lines name, read with ConsistentRead.
@@ -197,6 +216,30 @@ class TransactionMixin:
             raise DDBArgsError(
                 "Transaction doesn't balance: ASSET + EXPENSE - LIABILITY - "
                 f"EQUITY - INCOME = {imbalance}, not 0")
+
+    def fill_balancing_amount(self, lines, accounts):
+        """Give the line without an amount, if any, the amount that makes
+        lines balance under the accounting equation (see validate_lines).
+
+        Raises:
+            DDBArgsError: if that amount is 0 or out of range
+        """
+        missing = [line for line in lines if line.amount is None]
+        if not missing:
+            return
+        line = missing[0]
+        imbalance = sum(
+            accounts[other.account_id].account_type.equation_sign
+            * other.amount for other in lines if other is not line)
+        # equation_sign is +1 or -1, so it is its own inverse.
+        amount = (-imbalance
+                  * accounts[line.account_id].account_type.equation_sign)
+        if amount == 0:
+            raise DDBArgsError(
+                "The lines already balance, so the line without an amount "
+                "would be 0")
+        validate_amount(amount)
+        line.amount = amount
 
     def _balance_entries(self, ledger_id, old_lines, new_lines):
         """Update entries for every Account whose lines change.
@@ -267,7 +310,8 @@ class TransactionMixin:
     @retry_on_transaction_conflict()
     def create_transaction(self, *, ledger_id, txn_date, lines, creator,
                            source=TxnSource.MANUAL, payee=None, memo=None,
-                           tags=None, needs_review=None):
+                           tags=None, needs_review=None,
+                           cleared_accounts=None):
         """Create a Transaction and apply it to the Account balances.
 
         Every Account it names must be OPEN (a condition on each balance
@@ -280,7 +324,8 @@ class TransactionMixin:
         Args:
             ledger_id (str): the Ledger
             txn_date (str or date): "YYYY-MM-DD"
-            lines (list): see _resolve_lines
+            lines (list): see _resolve_lines. One line may leave out its
+                amount, and gets the one that makes the Transaction balance.
             creator (str): who or what is creating it
             source (str or TxnSource): MANUAL or PLAID. Only a Recurring Rule
                 creates RECURRING.
@@ -288,9 +333,12 @@ class TransactionMixin:
             memo (str or None): at most 4,096 characters
             tags (list[str] or None): at most 20, each at most 64 characters
             needs_review (bool or None): None for the default
+            cleared_accounts (list or None): Accounts (ids or paths) whose
+                lines are written cleared, whatever the lines say; each must
+                have a line
 
         Returns:
-            Transaction: with its history
+            Transaction: without history
 
         Raises:
             DDBArgsError: if an argument is invalid or the lines don't
@@ -316,8 +364,12 @@ class TransactionMixin:
             raise DDBArgsError("needs_review must be a boolean")
 
         lines = self._resolve_lines(ledger_id, lines)
+        if cleared_accounts is not None:
+            _mark_cleared(lines, self._resolve_account_refs(
+                ledger_id, cleared_accounts, what="cleared_accounts"), True)
         accounts = self._load_accounts(ledger_id,
                                        [line.account_id for line in lines])
+        self.fill_balancing_amount(lines, accounts)
         self.validate_lines(lines, accounts)
         _refuse_unopen(lines, accounts)
 
@@ -334,24 +386,57 @@ class TransactionMixin:
             self._raise_for_account_failure(exc.failed, account_ids, 1)
             raise DDBInternalError("Transaction id collision") from exc
 
-        self.fill_written_line_paths(ledger_id, txn.lines)
+        return self._written_result(txn)
+
+    def _written_result(self, txn):
+        """A Transaction just written, as returned: without history, and
+        with paths as fill_written_line_paths gives them."""
+        txn.history = None
+        self.fill_written_line_paths(txn.ledger_id, txn.lines)
         return txn
 
     # ------------------------------------------------------------------
     # Reads
     # ------------------------------------------------------------------
 
-    def get_transaction(self, *, ledger_id, txn_id):
-        """One Transaction, with its history, ACTIVE or DELETED.
+    def get_transaction(self, *, ledger_id, txn_id, history=False):
+        """One Transaction, ACTIVE or DELETED.
+
+        Without history, history is None, as in a listing. With it, history
+        is the decoded list of HistoryEntry, oldest first, so it reads as a
+        list rather than a compressed blob; such a Transaction can't be
+        stored again (see Transaction.storage_builtins). Each entry's
+        transaction has each line's path added next to its account_id: the
+        Account's path now, not when the entry was written, and None if it
+        has since been DELETED. One read of the Accounts serves the lines and
+        every entry.
 
         Raises:
-            DDBArgsError: if an id is invalid
+            DDBArgsError: if an argument is invalid
             DDBMissingError: if it does not exist
         """
         validate_ledger_id(ledger_id)
         validate_id(txn_id, what="transaction")
+        if not isinstance(history, bool):
+            raise DDBArgsError("history must be a boolean")
         txn = self._get_txn(ledger_id, txn_id, consistent=False)
-        self.fill_line_paths(ledger_id, txn.lines)
+        if not history:
+            txn.history = None
+            self.fill_line_paths(ledger_id, txn.lines)
+            return txn
+
+        entries = txn.history_entries()
+        snapshots = [e.transaction for e in entries
+                     if e.transaction is not None]
+        paths = self.account_paths(
+            ledger_id, [line.account_id for line in txn.lines]
+            + [line["account_id"] for snap in snapshots
+               for line in snap["lines"]])
+        for line in txn.lines:
+            line.path = paths.get(line.account_id)
+        for snap in snapshots:
+            snap["lines"] = [_with_path(line, paths) for line in snap["lines"]]
+        txn.history = entries
         return txn
 
     def _get_txn(self, ledger_id, txn_id, *, consistent):
@@ -360,34 +445,6 @@ class TransactionMixin:
                                 SK=self.txn_sk(txn_id), consistent=consistent)
         except DDBMissingError as exc:
             raise DDBMissingError(f"Transaction not found: {txn_id}") from exc
-
-    def get_transaction_history(self, *, ledger_id, txn_id):
-        """A Transaction's history, oldest first.
-
-        Each entry's transaction has each line's path added next to its
-        account_id: the Account's path now, not when the entry was written,
-        and None if it has since been DELETED. The stored history holds ids
-        only.
-
-        Returns:
-            list[HistoryEntry]
-
-        Raises:
-            DDBArgsError: if an id is invalid
-            DDBMissingError: if it does not exist
-        """
-        validate_ledger_id(ledger_id)
-        validate_id(txn_id, what="transaction")
-        entries = decode_history(
-            self._get_txn(ledger_id, txn_id, consistent=False).history)
-        snapshots = [e.transaction for e in entries
-                     if e.transaction is not None]
-        paths = self.account_paths(
-            ledger_id, [line["account_id"] for snap in snapshots
-                        for line in snap["lines"]])
-        for snap in snapshots:
-            snap["lines"] = [_with_path(line, paths) for line in snap["lines"]]
-        return entries
 
     def list_transactions(self, *, ledger_id, start_date=None, end_date=None,
                           newest_first=False, limit=50, cursor=None):
@@ -454,7 +511,8 @@ class TransactionMixin:
 
     def _fenced_txn_write(self, *, ledger_id, txn_id, version, plan, what):
         """Read a Transaction, plan a write, and apply it fenced on the
-        version read. plan(txn) returns (new_txn_row, old_lines, new_lines).
+        version read. plan(txn) returns (new_txn_row, old_lines, new_lines),
+        or a Transaction to return without writing (a no-op).
 
         See the class docstring for why the fence is unconditional.
         """
@@ -471,7 +529,10 @@ class TransactionMixin:
                 raise DDBTransactionStatusError(
                     f"Transaction {txn_id} is DELETED")
 
-            new_row, old_lines, new_lines = plan(txn)
+            planned = plan(txn)
+            if isinstance(planned, Transaction):
+                return planned
+            new_row, old_lines, new_lines = planned
             entries = self._balance_entries(ledger_id, old_lines, new_lines)
             items = [{"Put": self.put_entry(
                 new_row, conditions=["#version = :fence"],
@@ -503,7 +564,8 @@ class TransactionMixin:
     @retry_on_transaction_conflict()
     def edit_transaction(self, *, ledger_id, txn_id, creator, version=None,
                          txn_date=UNSET, lines=UNSET, payee=UNSET,
-                         memo=UNSET, tags=UNSET, needs_review=UNSET):
+                         memo=UNSET, tags=UNSET, needs_review=UNSET,
+                         cleared_accounts=None):
         """Edit an ACTIVE Transaction. Arguments left UNSET are unchanged;
         payee and memo may be set to None to clear them.
 
@@ -512,7 +574,8 @@ class TransactionMixin:
         their Account and amount: the multiset of (account, amount) pairs on
         CLOSED Accounts must be equal before and after, so no adding, moving
         onto or off, removing, or re-amounting. cleared may change on any
-        line, including on a CLOSED Account.
+        line, including on a CLOSED Account. One new line may leave out its
+        amount, as for create_transaction.
 
         needs_review is NOT recomputed from the new lines: only an explicit
         needs_review changes it. (An open question for Daniel; see the PR.)
@@ -527,9 +590,12 @@ class TransactionMixin:
                 history entry. The Transaction's own creator never changes.
             version (int or None): fence on this version; see the class
                 docstring
+            cleared_accounts (list or None): as for create_transaction,
+                applied to the new lines, so only with lines. To clear the
+                lines a Transaction already has, use clear_transaction.
 
         Returns:
-            Transaction: as written, with history
+            Transaction: as written, without history
 
         Raises:
             DDBArgsError: if an argument is invalid or nothing changes
@@ -560,34 +626,102 @@ class TransactionMixin:
             changes["needs_review"] = needs_review
         if lines is not UNSET:
             changes["lines"] = self._resolve_lines(ledger_id, lines)
+        if cleared_accounts is not None:
+            if lines is UNSET:
+                raise DDBArgsError(
+                    "cleared_accounts goes with lines; use clear_transaction "
+                    "to clear a Transaction's lines")
+            _mark_cleared(changes["lines"], self._resolve_account_refs(
+                ledger_id, cleared_accounts, what="cleared_accounts"), True)
         if not changes:
             raise DDBArgsError("Nothing to change")
 
         def plan(txn):
-            new_lines = changes.get("lines", txn.lines)
+            # Copies, since a stale read plans again from the same lines.
+            new_lines = [msgspec.structs.replace(ln)
+                         for ln in changes.get("lines", txn.lines)]
             accounts = self._load_accounts(
                 ledger_id, [ln.account_id for ln in txn.lines + new_lines])
+            self.fill_balancing_amount(new_lines, accounts)
             self.validate_lines(new_lines, accounts)
             _refuse_closed_changes(txn.lines, new_lines, accounts)
 
-            row = Transaction.from_item(txn.serialize(ts=self.ts), td=self.td)
-            for attr, value in changes.items():
-                setattr(row, attr, value)
-            row.version = txn.version + 1
-            row.updated_at = isotime()
-            row.render_keys()
-            row.history = encode_history([
-                *decode_history(txn.history),
-                HistoryEntry(at=row.updated_at, creator=creator,
-                             version=row.version,
-                             transaction=row.snapshot())])
-            return row, txn.lines, new_lines
+            planned = dict(changes)
+            if "lines" in planned:
+                planned["lines"] = new_lines
+            return (self._edited_row(txn, planned, creator), txn.lines,
+                    new_lines)
 
-        txn = self._fenced_txn_write(ledger_id=ledger_id, txn_id=txn_id,
-                                     version=version, plan=plan,
-                                     what="transaction edit")
-        self.fill_written_line_paths(ledger_id, txn.lines)
-        return txn
+        return self._written_result(self._fenced_txn_write(
+            ledger_id=ledger_id, txn_id=txn_id, version=version, plan=plan,
+            what="transaction edit"))
+
+    @retry_on_transaction_conflict()
+    def clear_transaction(self, *, ledger_id, txn_id, creator, account=None,
+                          cleared=True, version=None):
+        """Mark an ACTIVE Transaction's lines on one Account cleared (the
+        bank agrees with them), or uncleared with cleared=False; every line
+        without an account.
+
+        An edit of the cleared flags only, through the same fenced write as
+        edit_transaction, with a history entry. No Account or amount changes,
+        so no balance is touched, which is what lets it clear lines on CLOSED
+        Accounts. If every line named is already as asked, nothing is
+        written and the Transaction is returned as it is.
+
+        Without a version, a Transaction changed meanwhile is re-read and
+        cleared again, a few times, before DDBVersionConflictError; with one,
+        the write is fenced on it.
+
+        Args:
+            creator (str): who or what is clearing; recorded in the history
+            account (str or None): an id or path; None for every line
+            cleared (bool): True to clear, False to unclear
+
+        Returns:
+            Transaction: as written, without history
+
+        Raises:
+            DDBArgsError: if an argument is invalid, or the Transaction has no
+                line on account
+            DDBMissingError: if it or account does not exist
+            DDBTransactionStatusError: if it is DELETED
+            DDBVersionConflictError: if version is set and did not match, or
+                the Transaction kept changing
+        """
+        validate_creator(creator)
+        if not isinstance(cleared, bool):
+            raise DDBArgsError("cleared must be a boolean")
+        refs = (None if account is None
+                else self._resolve_account_refs(ledger_id, [account],
+                                                what="account"))
+
+        def plan(txn):
+            new_lines = [msgspec.structs.replace(ln) for ln in txn.lines]
+            _mark_cleared(new_lines, refs, cleared)
+            if new_lines == txn.lines:
+                return txn
+            return (self._edited_row(txn, {"lines": new_lines}, creator),
+                    txn.lines, new_lines)
+
+        return self._written_result(self._fenced_txn_write(
+            ledger_id=ledger_id, txn_id=txn_id, version=version, plan=plan,
+            what="transaction clear"))
+
+    def _edited_row(self, txn, changes, creator):
+        """The row an edit writes: txn with changes applied, the next
+        version, and a history entry holding the whole result."""
+        row = Transaction.from_item(txn.serialize(ts=self.ts), td=self.td)
+        for attr, value in changes.items():
+            setattr(row, attr, value)
+        row.version = txn.version + 1
+        row.updated_at = isotime()
+        row.render_keys()
+        row.history = encode_history([
+            *decode_history(txn.history),
+            HistoryEntry(at=row.updated_at, creator=creator,
+                         version=row.version, transaction=row.snapshot())])
+        return row
 
     @retry_on_transaction_conflict()
     def delete_transaction(self, *, ledger_id, txn_id, creator, version=None):
@@ -604,7 +738,7 @@ class TransactionMixin:
             creator (str): who or what is deleting it; recorded in the history
 
         Returns:
-            Transaction: the tombstone
+            Transaction: the tombstone, without history
 
         Raises:
             DDBTransactionStatusError: if it is already DELETED
@@ -629,11 +763,9 @@ class TransactionMixin:
                              version=row.version, deleted=True)])
             return row, txn.lines, []
 
-        txn = self._fenced_txn_write(ledger_id=ledger_id, txn_id=txn_id,
-                                     version=version, plan=plan,
-                                     what="transaction delete")
-        self.fill_written_line_paths(ledger_id, txn.lines)
-        return txn
+        return self._written_result(self._fenced_txn_write(
+            ledger_id=ledger_id, txn_id=txn_id, version=version, plan=plan,
+            what="transaction delete"))
 
 
 def _with_path(line, paths):
@@ -644,6 +776,21 @@ def _with_path(line, paths):
         if key == "account_id":
             out["path"] = paths.get(value)
     return out
+
+
+def _mark_cleared(lines, refs, cleared):
+    """Set cleared on the lines on the Accounts refs names (account_id ->
+    ref, from _resolve_account_refs), or on every line if refs is None.
+
+    Raises:
+        DDBArgsError: if an Account has no line
+    """
+    for account_id, ref in (refs or {}).items():
+        if not any(line.account_id == account_id for line in lines):
+            raise DDBArgsError(f"The transaction has no line on {ref}")
+    for line in lines:
+        if refs is None or line.account_id in refs:
+            line.cleared = cleared
 
 
 def _lines_by_account(lines):
