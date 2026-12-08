@@ -32,6 +32,7 @@ from ..types import (
     encode_history,
 )
 from ..util import (
+    UNSET,
     gen_id,
     isotime,
     parse_date,
@@ -44,17 +45,6 @@ from ..util import (
     validate_payee,
     validate_tags,
 )
-
-
-class _Unset:
-    """Marks an edit argument the caller left alone, so None can mean
-    "clear it"."""
-
-    def __repr__(self):
-        return "UNSET"
-
-
-UNSET = _Unset()
 
 
 class TransactionMixin:

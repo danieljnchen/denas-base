@@ -23,6 +23,7 @@ from ..errors import (
 )
 from ..types import Account, AccountNameMarker, AccountStatus
 from ..util import (
+    UNSET,
     account_name_key,
     gen_id,
     is_uuid7,
@@ -47,8 +48,7 @@ class AccountMixin:
     one-segment path names a top-level Account, and those are always named
     Assets, Liabilities, Equity, Income or Expenses.
 
-    Caller writes to an Account (rename, move, close, reopen, delete,
-    description) are fenced on the version DENAS read, so they never act on a
+    Caller writes to an Account (update, move, close, reopen, delete) are fenced on the version DENAS read, so they never act on a
     stale view of its name, parent or Status: if the Account changed in
     between, DENAS re-reads it with ConsistentRead and tries again, or, if
     the caller named a version, raises DDBVersionConflictError. Counter and
@@ -531,59 +531,70 @@ class AccountMixin:
         return self._with_path(ledger_id, account, ancestors)
 
     @retry_on_transaction_conflict()
-    def update_account(self, *, ledger_id, account, description,
-                       version=None):
-        """Set or clear (None) an Account's description.
+    def update_account(self, *, ledger_id, account, creator, name=UNSET,
+                       description=UNSET, version=None):
+        """Rename an Account, set or clear its description, or both.
 
-        Allowed on OPEN and CLOSED Accounts, including top-level ones.
+        Arguments left UNSET are unchanged; description may be None to clear
+        it. Both changes are one DynamoDB transaction, so a refused rename
+        leaves the description as it was too.
 
-        Raises:
-            DDBAccountStatusError: if the Account is DELETED
-            DDBVersionConflictError: if version is set and did not match
-        """
-        if description is not None:
-            validate_description(description)
+        A rename writes the new name marker (conditional on not existing) and
+        deletes the old one in the same transaction. A change of case only
+        keeps the same marker, since names compare ignoring case. Renaming to
+        the current name is a no-op, so an update with only that name writes
+        nothing.
 
-        def plan(acct):
-            _refuse_deleted(acct)
-            items = [{"Update": self._fenced_account_entry(
-                acct, set_attrs={"description": description})}]
-            return items, lambda acct, failed: _RETRY
-
-        return self._fenced_account_write(ledger_id=ledger_id,
-                                          account=account, version=version,
-                                          plan=plan, what="account")
-
-    @retry_on_transaction_conflict()
-    def rename_account(self, *, ledger_id, account, name, creator,
-                       version=None):
-        """Rename an Account.
-
-        One DynamoDB transaction: the new marker (conditional on not
-        existing), the old marker's delete, and the Account. A change of case
-        only keeps the same marker, since names compare ignoring case.
+        A description may be set on OPEN and CLOSED Accounts, including
+        top-level ones; a top-level Account can't be renamed.
 
         Args:
-            creator (str): recorded on the new name marker
+            creator (str): who or what is making the update; recorded on a
+                new name marker. Required even without a rename, as for
+                edit_transaction, so a caller never has to know whether its
+                update renames.
+            name (str or UNSET): the new name
+            description (str or None or UNSET): the new description, or None
+                to clear it
+
+        Returns:
+            Account: with its path
 
         Raises:
-            DDBTopLevelAccountError: for a top-level Account
+            DDBArgsError: if neither name nor description is given, or an
+                argument is invalid
+            DDBTopLevelAccountError: if a name is given for a top-level
+                Account
             DDBAccountStatusError: if the Account is DELETED
             DDBExistsError: if a sibling already has the name
             DDBVersionConflictError: if version is set and did not match
         """
-        validate_account_name(name)
         validate_creator(creator)
+        if name is UNSET and description is UNSET:
+            raise DDBArgsError("Account update needs a name or a description")
+        if name is not UNSET:
+            validate_account_name(name)
+        if description is not UNSET and description is not None:
+            validate_description(description)
 
         def plan(acct):
-            _refuse_top_level(acct, "renamed")
+            if name is not UNSET:
+                _refuse_top_level(acct, "renamed")
             _refuse_deleted(acct)
-            if acct.name == name:
+
+            set_attrs = {}
+            if description is not UNSET:
+                set_attrs["description"] = description
+            renaming = name is not UNSET and name != acct.name
+            if renaming:
+                set_attrs["name"] = name
+            if not set_attrs:
                 return self._with_path(ledger_id, acct)
 
             items = [{"Update": self._fenced_account_entry(
-                acct, set_attrs={"name": name})}]
-            if account_name_key(name) != account_name_key(acct.name):
+                acct, set_attrs=set_attrs)}]
+            if renaming and account_name_key(name) != account_name_key(
+                    acct.name):
                 items.append(self._marker_put(acct, parent_id=acct.parent_id,
                                               name=name, creator=creator))
                 items.append(self._marker_delete(acct))
@@ -598,7 +609,7 @@ class AccountMixin:
 
         return self._fenced_account_write(ledger_id=ledger_id,
                                           account=account, version=version,
-                                          plan=plan, what="account rename")
+                                          plan=plan, what="account update")
 
     @retry_on_transaction_conflict()
     def move_account(self, *, ledger_id, account, new_parent, creator,

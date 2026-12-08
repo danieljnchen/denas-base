@@ -536,7 +536,7 @@ class TestTemplatePaths:
 
     def test_paths_are_current(self, mgr, L, new_rule):
         rule = new_rule().rule
-        mgr.rename_account(ledger_id=L, account="Income:Salary",
+        mgr.update_account(ledger_id=L, account="Income:Salary",
                            name="Wages", creator="t")
         assert template_paths(mgr.get_rule(
             ledger_id=L, rule_id=rule.rule_id)) == [

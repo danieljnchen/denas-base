@@ -626,7 +626,7 @@ class TestLinePaths:
 
     def test_paths_are_current(self, mgr, L, new_txn):
         txn = new_txn()
-        mgr.rename_account(ledger_id=L, account="Expenses:Groceries",
+        mgr.update_account(ledger_id=L, account="Expenses:Groceries",
                            name="Food", creator="t")
         assert line_paths(mgr.get_transaction(
             ledger_id=L, txn_id=txn.txn_id))[0] == ("Expenses:Food", 8000)
@@ -688,7 +688,7 @@ class TestHistoryPaths:
         txn = new_txn()
         mgr.edit_transaction(ledger_id=L, txn_id=txn.txn_id, creator="t",
                              payee="x")
-        mgr.rename_account(ledger_id=L, account="Liabilities:Visa",
+        mgr.update_account(ledger_id=L, account="Liabilities:Visa",
                            name="Amex", creator="t")
         history = mgr.get_transaction_history(ledger_id=L, txn_id=txn.txn_id)
         for entry in history:
