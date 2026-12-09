@@ -15,6 +15,7 @@ from denas_base.errors import (
     DDBExistsError,
     DDBMissingError,
     DDBTopLevelAccountError,
+    DDBTransactionConflictError,
     DDBVersionConflictError,
 )
 from denas_base.types import AccountStatus, AccountType
@@ -275,6 +276,35 @@ class TestRename:
                                      name="Chase", creator="tester")
         assert renamed.version == 3
         assert reads[1] is True
+
+    def test_gives_up_if_it_keeps_changing(self, mgr, L, books, monkeypatch,
+                                           account):
+        # Every read is stale, so every fenced write loses. Without a caller
+        # version that is contention: DDBTransactionConflictError, safe to
+        # retry unchanged.
+        monkeypatch.setattr("denas_base.util.time.sleep", lambda _: None)
+        account_id = books.id("Assets:Checking")
+        stale = mgr.get_account_row(L, account_id)
+        mgr.update_account(ledger_id=L, account=account_id, description="x",
+                           creator="tester")
+        real = mgr.get_account_row
+        monkeypatch.setattr(
+            mgr, "get_account_row",
+            lambda ledger_id, aid, *, consistent=False: (
+                stale if aid == account_id
+                else real(ledger_id, aid, consistent=consistent)))
+        with pytest.raises(DDBTransactionConflictError):
+            mgr.update_account(ledger_id=L, account=account_id,
+                               name="Chase", creator="tester")
+        with pytest.raises(DDBTransactionConflictError):
+            mgr.close_account(ledger_id=L, account=account_id)
+        monkeypatch.undo()
+        checking = account(account_id)
+        assert (checking.name, checking.version) == ("Checking", 2)
+        # A caller's version that doesn't match is still a version conflict.
+        with pytest.raises(DDBVersionConflictError):
+            mgr.update_account(ledger_id=L, account=account_id,
+                               name="Chase", creator="tester", version=1)
 
 
 class TestMove:

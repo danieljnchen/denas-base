@@ -160,8 +160,42 @@ class TestDump:
         rows = drain_dump(mgr, ctv.ledger_id)
         assert isinstance(rows[0], LedgerInfo)
         kinds = [type(r) for r in rows]
-        assert kinds.index(Transaction) > kinds.index(AccountNameMarker) > \
-            kinds.index(Account)
+        assert kinds.index(Transaction) > kinds.index(Account)
+        assert kinds.count(Account) == len(books.ids)
+        assert kinds.count(Transaction) == 1
+
+    def test_name_markers_are_left_out(self, ctv, mgr, books, scan_all):
+        # The table has a marker per live Account; the dump has none.
+        stored = [r["type"]["S"] for r in scan_all()]
+        assert stored.count("AccountNameMarker") == len(books.ids)
+        rows = drain_dump(mgr, ctv.ledger_id)
+        assert not any(isinstance(r, AccountNameMarker) for r in rows)
+        assert len(rows) == len(stored) - len(books.ids)
+
+    def test_since_after_rename_has_the_account_only(self, ctv, mgr, books):
+        time.sleep(0.01)
+        cut = isotime()
+        time.sleep(0.01)
+        mgr.update_account(ledger_id=ctv.ledger_id,
+                           account="Assets:Checking", name="Current",
+                           creator="tester")
+        rows = drain_dump(mgr, ctv.ledger_id, since=cut)
+        # The rename wrote a new marker too, but markers are never dumped.
+        assert [(type(r), r.account_id, r.name) for r in rows] == [
+            (Account, books.id("Assets:Checking"), "Current")]
+
+    def test_page_of_only_markers_is_empty_with_a_cursor(self, ctv, mgr,
+                                                         books):
+        # Sort keys group the rows: the Ledger, then the Accounts, then the
+        # markers. A page that reads only markers returns nothing.
+        first, cursor = mgr.dump_ledger(ledger_id=ctv.ledger_id,
+                                        limit=1 + len(books.ids))
+        assert isinstance(first[0], LedgerInfo)
+        assert all(isinstance(r, Account) for r in first[1:])
+        page, cursor = mgr.dump_ledger(ledger_id=ctv.ledger_id, limit=3,
+                                       cursor=cursor)
+        assert page == []
+        assert cursor is not None
 
     def test_since_filters_on_updated_at(self, ctv, mgr, books):
         time.sleep(0.01)

@@ -274,13 +274,22 @@ class TestHistory:
     def test_round_trip(self):
         entries = [HistoryEntry(at="a", creator="c", version=1,
                                 transaction={"x": 1}),
-                   HistoryEntry(at="b", creator="d", version=2, deleted=True)]
+                   HistoryEntry(at="b", creator="d", version=2,
+                                transaction={"status": "DELETED"})]
         assert decode_history(encode_history(entries)) == entries
 
-    def test_delete_entry_has_no_transaction(self):
-        entry = HistoryEntry(at="b", creator="d", version=2, deleted=True)
-        assert "transaction" not in msgspec.json.decode(
-            msgspec.json.encode(entry))
+    def test_every_entry_has_a_transaction(self):
+        with pytest.raises(TypeError):
+            HistoryEntry(at="b", creator="d", version=2)
+        with pytest.raises(msgspec.ValidationError):
+            msgspec.json.decode(b'[{"at":"b","creator":"d","version":2}]',
+                                type=list[HistoryEntry])
+
+    def test_no_deleted_flag(self):
+        entry = HistoryEntry(at="b", creator="d", version=2,
+                             transaction={"status": "DELETED"})
+        assert set(msgspec.json.decode(msgspec.json.encode(entry))) == {
+            "at", "creator", "version", "transaction"}
 
     def test_snapshot_has_no_history_or_keys(self):
         txn = make_txn()

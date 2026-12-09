@@ -41,20 +41,19 @@ def drop_line_paths(lines):
     return [{k: v for k, v in line.items() if k != "path"} for line in lines]
 
 
-class HistoryEntry(msgspec.Struct, kw_only=True, omit_defaults=True):
+class HistoryEntry(msgspec.Struct, kw_only=True):
     """One write in a Transaction's history.
 
     transaction is the whole Transaction after the write (public fields, no
     history and no keys), so any past version reads whole with no diffing.
-    The first entry is the create. A delete's entry has deleted=True and no
-    transaction, since nothing in it changed but its Status.
+    Every entry has one. The first entry is the create; a delete's entry is
+    the tombstone, with status DELETED.
     """
 
     at: str
     creator: str
     version: int
-    transaction: dict | None = None
-    deleted: bool = False
+    transaction: dict
 
 
 _HISTORY_ENCODER = msgspec.json.Encoder()

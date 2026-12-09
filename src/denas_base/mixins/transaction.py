@@ -20,6 +20,7 @@ from ..errors import (
     DDBArgsError,
     DDBInternalError,
     DDBMissingError,
+    DDBTransactionConflictError,
     DDBTransactionStatusError,
     DDBVersionConflictError,
 )
@@ -67,7 +68,9 @@ class TransactionMixin:
     the old lines, so applying it against a newer Transaction would lose an
     update. On a failed fence DENAS re-reads with ConsistentRead, recomputes
     and retries; a caller that named a version gets DDBVersionConflictError
-    instead.
+    instead. If every retry loses, the write raises
+    DDBTransactionConflictError, which the caller may retry unchanged: it is
+    contention, not a stale view of the caller's.
 
     Every Transaction returned has each line's path filled in from one read
     of the Ledger's Accounts per call (AccountMixin.fill_line_paths); so do
@@ -426,8 +429,7 @@ class TransactionMixin:
             return txn
 
         entries = txn.history_entries()
-        snapshots = [e.transaction for e in entries
-                     if e.transaction is not None]
+        snapshots = [e.transaction for e in entries]
         paths = self.account_paths(
             ledger_id, [line.account_id for line in txn.lines]
             + [line["account_id"] for snap in snapshots
@@ -558,7 +560,10 @@ class TransactionMixin:
 
             return new_row
 
-        raise DDBVersionConflictError(
+        # A caller's version either mismatched (raised above) or fenced the
+        # first attempt, so only a caller without one gets here: every
+        # attempt lost to other writes, which is contention.
+        raise DDBTransactionConflictError(
             f"Transaction {txn_id} kept changing; try again")
 
     @retry_on_transaction_conflict()
@@ -604,6 +609,8 @@ class TransactionMixin:
             DDBAccountStatusError: if a changed line touches an Account that
                 is not OPEN
             DDBVersionConflictError: if version is set and did not match
+            DDBTransactionConflictError: if it kept changing, or contention
+                outlasted the retries; safe to retry unchanged
         """
         validate_creator(creator)
         changes = {}
@@ -670,8 +677,8 @@ class TransactionMixin:
         written and the Transaction is returned as it is.
 
         Without a version, a Transaction changed meanwhile is re-read and
-        cleared again, a few times, before DDBVersionConflictError; with one,
-        the write is fenced on it.
+        cleared again, a few times, before DDBTransactionConflictError; with
+        one, the write is fenced on it.
 
         Args:
             creator (str): who or what is clearing; recorded in the history
@@ -686,8 +693,9 @@ class TransactionMixin:
                 line on account
             DDBMissingError: if it or account does not exist
             DDBTransactionStatusError: if it is DELETED
-            DDBVersionConflictError: if version is set and did not match, or
-                the Transaction kept changing
+            DDBVersionConflictError: if version is set and did not match
+            DDBTransactionConflictError: if it kept changing, or contention
+                outlasted the retries; safe to retry unchanged
         """
         validate_creator(creator)
         if not isinstance(cleared, bool):
@@ -709,8 +717,8 @@ class TransactionMixin:
             what="transaction clear"))
 
     def _edited_row(self, txn, changes, creator):
-        """The row an edit writes: txn with changes applied, the next
-        version, and a history entry holding the whole result."""
+        """The row an edit, clear or delete writes: txn with changes applied,
+        the next version, and a history entry holding the whole result."""
         row = Transaction.from_item(txn.serialize(ts=self.ts), td=self.td)
         for attr, value in changes.items():
             setattr(row, attr, value)
@@ -732,7 +740,7 @@ class TransactionMixin:
         Account (reopen it first), since that Account's balance would change.
         The tombstone drops out of the date listing and the review queue,
         can't be edited, and still appears in dumps. Its history gets an entry
-        with deleted=True and no copy of the Transaction.
+        like an edit's, holding the whole tombstone (status DELETED).
 
         Args:
             creator (str): who or what is deleting it; recorded in the history
@@ -744,6 +752,8 @@ class TransactionMixin:
             DDBTransactionStatusError: if it is already DELETED
             DDBAccountStatusError: if a line is on an Account that is not OPEN
             DDBVersionConflictError: if version is set and did not match
+            DDBTransactionConflictError: if it kept changing, or contention
+                outlasted the retries; safe to retry unchanged
         """
         validate_creator(creator)
 
@@ -752,16 +762,8 @@ class TransactionMixin:
                 ledger_id, [ln.account_id for ln in txn.lines])
             _refuse_unopen(txn.lines, accounts)
 
-            row = Transaction.from_item(txn.serialize(ts=self.ts), td=self.td)
-            row.status = TxnStatus.DELETED
-            row.version = txn.version + 1
-            row.updated_at = isotime()
-            row.render_keys()
-            row.history = encode_history([
-                *decode_history(txn.history),
-                HistoryEntry(at=row.updated_at, creator=creator,
-                             version=row.version, deleted=True)])
-            return row, txn.lines, []
+            return (self._edited_row(txn, {"status": TxnStatus.DELETED},
+                                     creator), txn.lines, [])
 
         return self._written_result(self._fenced_txn_write(
             ledger_id=ledger_id, txn_id=txn_id, version=version, plan=plan,

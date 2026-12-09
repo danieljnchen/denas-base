@@ -19,6 +19,7 @@ from ..errors import (
     DDBInternalError,
     DDBMissingError,
     DDBTopLevelAccountError,
+    DDBTransactionConflictError,
     DDBVersionConflictError,
 )
 from ..types import Account, AccountNameMarker, AccountStatus
@@ -51,9 +52,12 @@ class AccountMixin:
     Caller writes to an Account (update, move, close, reopen, delete) are fenced on the version DENAS read, so they never act on a
     stale view of its name, parent or Status: if the Account changed in
     between, DENAS re-reads it with ConsistentRead and tries again, or, if
-    the caller named a version, raises DDBVersionConflictError. Counter and
-    balance changes don't move version, so they never cause that retry; rules
-    that depend on them are explicit conditions instead.
+    the caller named a version, raises DDBVersionConflictError. If every
+    retry loses, the write raises DDBTransactionConflictError, which the
+    caller may retry unchanged: it is contention, not a stale view of the
+    caller's. Counter and balance changes don't move version, so they never
+    cause that retry; rules that depend on them are explicit conditions
+    instead.
 
     Every update to a parent is conditional on the parent existing, so a
     write never upserts a stub of a row.
@@ -447,7 +451,10 @@ class AccountMixin:
 
             return self._reread_account(ledger_id, account_id)
 
-        raise DDBVersionConflictError(
+        # A caller's version that didn't match raised above, so every
+        # attempt lost to other writes: contention, which the caller may
+        # retry unchanged.
+        raise DDBTransactionConflictError(
             f"Account {account_id} kept changing; try again")
 
     # ------------------------------------------------------------------
@@ -568,6 +575,8 @@ class AccountMixin:
             DDBAccountStatusError: if the Account is DELETED
             DDBExistsError: if a sibling already has the name
             DDBVersionConflictError: if version is set and did not match
+            DDBTransactionConflictError: if it kept changing, or contention
+                outlasted the retries; safe to retry unchanged
         """
         validate_creator(creator)
         if name is UNSET and description is UNSET:
@@ -645,6 +654,8 @@ class AccountMixin:
                 deep
             DDBExistsError: if the new parent already has a child of that name
             DDBVersionConflictError: if version is set and did not match
+            DDBTransactionConflictError: if it kept changing, or contention
+                outlasted the retries; safe to retry unchanged
         """
         validate_ledger_id(ledger_id)
         validate_creator(creator)
@@ -753,6 +764,8 @@ class AccountMixin:
             DDBAccountNotEmptyError: if a child is OPEN, or an ASSET or
                 LIABILITY balance is not zero
             DDBVersionConflictError: if version is set and did not match
+            DDBTransactionConflictError: if it kept changing, or contention
+                outlasted the retries; safe to retry unchanged
         """
         def plan(acct):
             _refuse_top_level(acct, "closed")
@@ -805,6 +818,8 @@ class AccountMixin:
             DDBAccountStatusError: if the Account is not CLOSED, or its
                 parent is not OPEN
             DDBVersionConflictError: if version is set and did not match
+            DDBTransactionConflictError: if it kept changing, or contention
+                outlasted the retries; safe to retry unchanged
         """
         def plan(acct):
             if acct.status != AccountStatus.CLOSED:
@@ -846,6 +861,8 @@ class AccountMixin:
             DDBAccountStatusError: if it is already DELETED
             DDBAccountNotEmptyError: if it has lines or children
             DDBVersionConflictError: if version is set and did not match
+            DDBTransactionConflictError: if it kept changing, or contention
+                outlasted the retries; safe to retry unchanged
         """
         def plan(acct):
             _refuse_top_level(acct, "deleted")

@@ -216,13 +216,23 @@ class LedgerMixin:
     # ------------------------------------------------------------------
 
     def dump_ledger(self, *, ledger_id, since=None, limit=None, cursor=None):
-        """One page of everything in a Ledger changed at or after since.
+        """One page of everything in a Ledger changed at or after since,
+        except Account name markers.
 
         Reads the Ledger's partition and filters on updated_at, so it returns
-        every row kind, tombstones included (DELETED Accounts and
-        Transactions keep their rows). One DynamoDB query page per call, since
-        a Lambda response is at most 6 MB; a Transaction's history stays
-        gzipped. Because the filter runs after the read, a page can be empty
+        every row except name markers, tombstones included (DELETED Accounts
+        and Transactions keep their rows). Name markers are an index of the
+        live Accounts: each Account that isn't DELETED has exactly one, under
+        its parent (ROOT for a top-level Account) at its case-folded name, so
+        a restore rebuilds them from the Accounts.
+        They are left out because a rename, move or delete removes the old
+        marker outright, which a dump of changes since a time could never
+        show. A filter can't name a key attribute, so they are dropped after
+        the read.
+
+        One DynamoDB query page per call, since a Lambda response is at most
+        6 MB; a Transaction's history stays gzipped. Because the filter and
+        the dropped markers come after the read, a page can be short or empty
         while the cursor is not None: keep paging until it is.
 
         updated_at is stamped before a write commits, so a write stamped just
@@ -235,7 +245,7 @@ class LedgerMixin:
             since (str or datetime or None): ISO-8601 timestamp with a time
                 zone, or an aware datetime; None dumps everything
             limit (int or None): DynamoDB page size (rows read, before the
-                filter)
+                filter and before name markers are dropped)
             cursor (str or None): from the previous page
 
         Returns:
@@ -259,7 +269,9 @@ class LedgerMixin:
             params["ExpressionAttributeValues"][":since"] = self.ts.serialize(
                 _normalize_since(since))
 
-        return self.run_query(params, cursor=cursor, limit=limit)
+        rows, next_cursor = self.run_query(params, cursor=cursor, limit=limit)
+        return ([row for row in rows
+                 if not isinstance(row, AccountNameMarker)], next_cursor)
 
     # ------------------------------------------------------------------
     # Deletion (operator only)
