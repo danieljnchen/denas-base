@@ -154,6 +154,22 @@ def drain_dump(mgr, ledger_id, **kwargs):
             return rows
 
 
+@pytest.fixture
+def query_responses(mgr, monkeypatch):
+    """Record the raw DynamoDB response of every query, so a test sees what
+    crossed the wire rather than what dump_ledger returned."""
+    real = mgr.dynamodb_client.query
+    responses = []
+
+    def _query(**kwargs):
+        resp = real(**kwargs)
+        responses.append(resp)
+        return resp
+
+    monkeypatch.setattr(mgr.dynamodb_client, "query", _query)
+    return responses
+
+
 class TestDump:
     def test_dumps_every_row_ledger_first(self, ctv, mgr, books):
         spend(mgr, ctv.ledger_id)
@@ -164,15 +180,24 @@ class TestDump:
         assert kinds.count(Account) == len(books.ids)
         assert kinds.count(Transaction) == 1
 
-    def test_name_markers_are_left_out(self, ctv, mgr, books, scan_all):
+    def test_name_markers_are_left_out(self, ctv, mgr, books, scan_all,
+                                       query_responses):
         # The table has a marker per live Account; the dump has none.
         stored = [r["type"]["S"] for r in scan_all()]
         assert stored.count("AccountNameMarker") == len(books.ids)
         rows = drain_dump(mgr, ctv.ledger_id)
         assert not any(isinstance(r, AccountNameMarker) for r in rows)
         assert len(rows) == len(stored) - len(books.ids)
+        # DynamoDB's filter dropped them: none came back from the query.
+        returned = [item["type"]["S"] for resp in query_responses
+                    for item in resp["Items"]]
+        assert len(returned) == len(rows)
+        assert "AccountNameMarker" not in returned
+        assert sum(resp["ScannedCount"] for resp in query_responses) == len(
+            stored)
 
-    def test_since_after_rename_has_the_account_only(self, ctv, mgr, books):
+    def test_since_after_rename_has_the_account_only(self, ctv, mgr, books,
+                                                     query_responses):
         time.sleep(0.01)
         cut = isotime()
         time.sleep(0.01)
@@ -180,12 +205,17 @@ class TestDump:
                            account="Assets:Checking", name="Current",
                            creator="tester")
         rows = drain_dump(mgr, ctv.ledger_id, since=cut)
-        # The rename wrote a new marker too, but markers are never dumped.
+        # The rename wrote a new marker too, but markers are never dumped:
+        # the since filter and the marker filter combine in the query.
         assert [(type(r), r.account_id, r.name) for r in rows] == [
             (Account, books.id("Assets:Checking"), "Current")]
+        returned = [item["type"]["S"] for resp in query_responses
+                    for item in resp["Items"]]
+        assert returned == ["Account"]
 
     def test_page_of_only_markers_is_empty_with_a_cursor(self, ctv, mgr,
-                                                         books):
+                                                         books,
+                                                         query_responses):
         # Sort keys group the rows: the Ledger, then the Accounts, then the
         # markers. A page that reads only markers returns nothing.
         first, cursor = mgr.dump_ledger(ledger_id=ctv.ledger_id,
@@ -196,6 +226,10 @@ class TestDump:
                                        cursor=cursor)
         assert page == []
         assert cursor is not None
+        # The query read three markers and its filter returned none.
+        resp = query_responses[-1]
+        assert (resp["ScannedCount"], resp["Count"]) == (3, 0)
+        assert resp["Items"] == []
 
     def test_since_filters_on_updated_at(self, ctv, mgr, books):
         time.sleep(0.01)

@@ -113,6 +113,12 @@ def check_invariants(mgr, L):
             assert t.GSI1PK is None and t.GSI2PK is None
         hist = decode_history(t.history)
         assert [h.version for h in hist] == list(range(1, t.version + 1))
+        # Every entry carries a whole snapshot, and the last one is the row.
+        assert all(h.transaction for h in hist), t.txn_id
+        public = {k: v for k, v in t.public_dict().items() if k != "history"}
+        public["lines"] = [{k: v for k, v in ln.items() if k != "path"}
+                           for ln in public["lines"]]
+        assert hist[-1].transaction == public, t.txn_id
 
     children, open_children = Counter(), Counter()
     for a in accounts.values():

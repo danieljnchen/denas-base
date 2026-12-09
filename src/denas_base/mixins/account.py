@@ -57,7 +57,9 @@ class AccountMixin:
     caller may retry unchanged: it is contention, not a stale view of the
     caller's. Counter and balance changes don't move version, so they never
     cause that retry; rules that depend on them are explicit conditions
-    instead.
+    instead. A rename, move or delete whose Account's name marker is missing
+    or names another Account raises DDBCorruptedError at once, since no
+    retry can fix that.
 
     Every update to a parent is conditional on the parent existing, so a
     write never upserts a stub of a row.
@@ -396,6 +398,35 @@ class AccountMixin:
             conditions=["#account_id = :marker_account_id"],
             values={":marker_account_id": account.account_id})}
 
+    def _raise_if_marker_lost(self, acct, failed, index):
+        """Raise DDBCorruptedError if the marker delete at index failed
+        because the Account's marker is missing or names another Account.
+
+        A marker changes only in the same transaction as its Account's
+        version, so if the Account still has the version the write was
+        planned from, re-reading and retrying can never bring the marker
+        back: that is corruption, not contention. The failed delete returns
+        the marker as it was (ALL_OLD, None if missing), and one consistent
+        read of the Account rules out a write that changed it meanwhile but
+        whose own failure DynamoDB didn't report. A marker that is present
+        and names this Account returns, so the write retries.
+        """
+        if index not in failed:
+            return
+        marker = failed[index]
+        if marker is not None and marker.account_id == acct.account_id:
+            return
+        current = self.get_account_row(acct.ledger_id, acct.account_id,
+                                       consistent=True)
+        if current.version != acct.version:
+            return
+        sk = self.marker_sk(acct.parent_id, acct.name)
+        found = ("is missing" if marker is None
+                 else f"names Account {marker.account_id}")
+        raise DDBCorruptedError(
+            f"Account {acct.account_id} ({acct.name!r}): its name marker "
+            f"{sk} {found}; that is corruption, so retrying won't help")
+
     # ------------------------------------------------------------------
     # The fenced write loop
     # ------------------------------------------------------------------
@@ -577,6 +608,8 @@ class AccountMixin:
             DDBVersionConflictError: if version is set and did not match
             DDBTransactionConflictError: if it kept changing, or contention
                 outlasted the retries; safe to retry unchanged
+            DDBCorruptedError: if its name marker is missing or names
+                another Account; retrying can't help
         """
         validate_creator(creator)
         if name is UNSET and description is UNSET:
@@ -609,6 +642,7 @@ class AccountMixin:
                 items.append(self._marker_delete(acct))
 
             def classify(acct, failed):
+                self._raise_if_marker_lost(acct, failed, 2)
                 if 1 in failed:
                     raise DDBExistsError(
                         f"An account named {name!r} already exists there")
@@ -656,6 +690,8 @@ class AccountMixin:
             DDBVersionConflictError: if version is set and did not match
             DDBTransactionConflictError: if it kept changing, or contention
                 outlasted the retries; safe to retry unchanged
+            DDBCorruptedError: if its name marker is missing or names
+                another Account; retrying can't help
         """
         validate_ledger_id(ledger_id)
         validate_creator(creator)
@@ -727,6 +763,7 @@ class AccountMixin:
                     values={":ancestor_parent_id": ancestor.parent_id})})
 
             def classify(acct, failed):
+                self._raise_if_marker_lost(acct, failed, 2)
                 if 1 in failed:
                     raise DDBExistsError(
                         f"An account named {acct.name!r} already exists "
@@ -863,6 +900,8 @@ class AccountMixin:
             DDBVersionConflictError: if version is set and did not match
             DDBTransactionConflictError: if it kept changing, or contention
                 outlasted the retries; safe to retry unchanged
+            DDBCorruptedError: if its name marker is missing or names
+                another Account; retrying can't help
         """
         def plan(acct):
             _refuse_top_level(acct, "deleted")
@@ -882,6 +921,7 @@ class AccountMixin:
             ]
 
             def classify(acct, failed):
+                self._raise_if_marker_lost(acct, failed, 1)
                 old = failed.get(0)
                 if old is not None and old.num_lines:
                     raise DDBAccountNotEmptyError(

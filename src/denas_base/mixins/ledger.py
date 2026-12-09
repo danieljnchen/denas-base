@@ -224,16 +224,17 @@ class LedgerMixin:
         and Transactions keep their rows). Name markers are an index of the
         live Accounts: each Account that isn't DELETED has exactly one, under
         its parent (ROOT for a top-level Account) at its case-folded name, so
-        a restore rebuilds them from the Accounts.
+        a restore must rebuild them from the live Accounts.
         They are left out because a rename, move or delete removes the old
         marker outright, which a dump of changes since a time could never
-        show. A filter can't name a key attribute, so they are dropped after
-        the read.
+        show. The query's filter drops them by their type attribute (a filter
+        can't name a key attribute, but type isn't one), so they never leave
+        DynamoDB.
 
         One DynamoDB query page per call, since a Lambda response is at most
-        6 MB; a Transaction's history stays gzipped. Because the filter and
-        the dropped markers come after the read, a page can be short or empty
-        while the cursor is not None: keep paging until it is.
+        6 MB; a Transaction's history stays gzipped. DynamoDB applies the
+        filter after the read, so a page can be short or empty while the
+        cursor is not None: keep paging until it is.
 
         updated_at is stamped before a write commits, so a write stamped just
         before a dump began can commit just after it. Callers should ask for
@@ -245,7 +246,7 @@ class LedgerMixin:
             since (str or datetime or None): ISO-8601 timestamp with a time
                 zone, or an aware datetime; None dumps everything
             limit (int or None): DynamoDB page size (rows read, before the
-                filter and before name markers are dropped)
+                filter drops name markers and rows older than since)
             cursor (str or None): from the previous page
 
         Returns:
@@ -256,22 +257,25 @@ class LedgerMixin:
         """
         validate_ledger_id(ledger_id)
 
+        filters = ["#type <> :marker_type"]
         params = {
             "KeyConditionExpression": "#pk = :pk",
-            "ExpressionAttributeNames": {"#pk": "PK"},
+            # TYPE is a reserved word.
+            "ExpressionAttributeNames": {"#pk": "PK", "#type": "type"},
             "ExpressionAttributeValues": {
                 ":pk": self.ts.serialize(self.ledger_pk(ledger_id)),
+                ":marker_type": self.ts.serialize(
+                    AccountNameMarker.__struct_config__.tag),
             },
         }
         if since is not None:
-            params["FilterExpression"] = "#updated_at >= :since"
+            filters.append("#updated_at >= :since")
             params["ExpressionAttributeNames"]["#updated_at"] = "updated_at"
             params["ExpressionAttributeValues"][":since"] = self.ts.serialize(
                 _normalize_since(since))
+        params["FilterExpression"] = " AND ".join(filters)
 
-        rows, next_cursor = self.run_query(params, cursor=cursor, limit=limit)
-        return ([row for row in rows
-                 if not isinstance(row, AccountNameMarker)], next_cursor)
+        return self.run_query(params, cursor=cursor, limit=limit)
 
     # ------------------------------------------------------------------
     # Deletion (operator only)
