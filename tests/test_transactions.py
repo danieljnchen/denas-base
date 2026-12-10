@@ -402,14 +402,32 @@ class TestEdit:
 
     def test_gives_up_if_it_keeps_changing(self, mgr, L, new_txn,
                                            monkeypatch):
+        # Without a caller version, losing every retry is contention: safe
+        # to retry unchanged, so DDBTransactionConflictError.
+        monkeypatch.setattr("denas_base.util.time.sleep", lambda _: None)
         txn = new_txn()
         stale = mgr._get_txn(L, txn.txn_id, consistent=True)
         mgr.edit_transaction(ledger_id=L, txn_id=txn.txn_id, creator="a",
                              payee="x")
         monkeypatch.setattr(mgr, "_get_txn", lambda *a, **k: stale)
-        with pytest.raises(DDBVersionConflictError):
+        with pytest.raises(DDBTransactionConflictError):
             mgr.edit_transaction(ledger_id=L, txn_id=txn.txn_id, creator="b",
                                  payee="y")
+        with pytest.raises(DDBTransactionConflictError):
+            mgr.delete_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                   creator="b")
+        monkeypatch.undo()
+        assert mgr.get_transaction(ledger_id=L,
+                                   txn_id=txn.txn_id).payee == "x"
+
+    def test_stale_caller_version_is_a_version_conflict(self, mgr, L,
+                                                        new_txn):
+        txn = new_txn()
+        mgr.edit_transaction(ledger_id=L, txn_id=txn.txn_id, creator="a",
+                             payee="x")
+        with pytest.raises(DDBVersionConflictError):
+            mgr.delete_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                   creator="b", version=1)
 
     def test_worst_case_fits_one_dynamodb_transaction(self, mgr, L, ledger,
                                                       account):
@@ -557,14 +575,23 @@ class TestDelete:
         assert mgr.list_transactions(ledger_id=L)[0] == []
         assert mgr.list_review_queue(ledger_id=L)[0] == []
 
-    def test_history_marker_without_a_copy(self, mgr, L, new_txn):
+    def test_history_entry_is_the_whole_tombstone(self, mgr, L, new_txn):
         txn = new_txn()
-        mgr.delete_transaction(ledger_id=L, txn_id=txn.txn_id,
-                               creator="remover")
-        history = mgr.get_transaction(ledger_id=L, txn_id=txn.txn_id, history=True).history
-        assert history[-1].deleted is True
-        assert history[-1].transaction is None
-        assert history[-1].creator == "remover"
+        tomb = mgr.delete_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                      creator="remover")
+        history = mgr.get_transaction(ledger_id=L, txn_id=txn.txn_id,
+                                      history=True).history
+        entry = history[-1]
+        assert entry.creator == "remover"
+        assert entry.version == 2
+        assert entry.transaction["status"] == TxnStatus.DELETED
+        assert entry.transaction["version"] == 2
+        assert entry.transaction["txn_id"] == txn.txn_id
+        # Its lines get paths like any other entry's.
+        assert [(ln["path"], ln["amount"])
+                for ln in entry.transaction["lines"]] == [
+            (ln.path, ln.amount) for ln in tomb.lines]
+        assert tomb.lines[0].path is not None
 
     def test_deleted_cannot_be_edited_or_redeleted(self, mgr, L, new_txn):
         txn = new_txn()
@@ -712,13 +739,12 @@ class TestHistoryPaths:
         assert [line["path"] for line in history[0].transaction["lines"]] == [
             None, "Assets:Checking"]
 
-    def test_delete_entry_stays_empty(self, mgr, L, new_txn):
+    def test_delete_entry_gets_paths_too(self, mgr, L, new_txn):
         txn = new_txn()
         mgr.delete_transaction(ledger_id=L, txn_id=txn.txn_id, creator="t")
         history = mgr.get_transaction(ledger_id=L, txn_id=txn.txn_id, history=True).history
-        assert history[-1].transaction is None
-        assert history[0].transaction["lines"][0]["path"] == \
-            "Expenses:Groceries"
+        assert [e.transaction["lines"][0]["path"] for e in history] == [
+            "Expenses:Groceries", "Expenses:Groceries"]
 
 
 class TestPathsAfterAWriteFailSoft:
@@ -1007,8 +1033,9 @@ class TestClear:
         stale = mgr._get_txn(L, txn.txn_id, consistent=True)
         mgr.edit_transaction(ledger_id=L, txn_id=txn.txn_id, creator="a",
                              payee="x")
+        monkeypatch.setattr("denas_base.util.time.sleep", lambda _: None)
         monkeypatch.setattr(mgr, "_get_txn", lambda *a, **k: stale)
-        with pytest.raises(DDBVersionConflictError):
+        with pytest.raises(DDBTransactionConflictError):
             mgr.clear_transaction(ledger_id=L, txn_id=txn.txn_id,
                                   creator="rec")
 

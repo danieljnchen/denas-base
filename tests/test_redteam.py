@@ -13,7 +13,11 @@ from collections import Counter
 import pytest
 from botocore.exceptions import ClientError
 
-from denas_base.const import MAX_ABS_AMOUNT, MAX_ACCOUNT_DEPTH
+from denas_base.const import (
+    ACCOUNT_NAME_SK_PREFIX,
+    MAX_ABS_AMOUNT,
+    MAX_ACCOUNT_DEPTH,
+)
 from denas_base.errors import (
     DDBAccountMoveError,
     DDBAccountNotEmptyError,
@@ -26,6 +30,7 @@ from denas_base.errors import (
     DDBMissingError,
     DDBRuleStatusError,
     DDBTopLevelAccountError,
+    DDBTransactionConflictError,
     DDBTransactionStatusError,
     DDBVersionConflictError,
 )
@@ -65,6 +70,17 @@ def txn(mgr, L, *pairs, date="2026-01-05", **kw):
 # Whole-ledger invariant checker
 # ----------------------------------------------------------------------
 
+def name_markers(mgr, L):
+    return mgr.query_all({
+        "KeyConditionExpression": "#pk = :pk AND begins_with(#sk, :sk)",
+        "ExpressionAttributeNames": {"#pk": "PK", "#sk": "SK"},
+        "ExpressionAttributeValues": {
+            ":pk": mgr.ts.serialize(mgr.ledger_pk(L)),
+            ":sk": mgr.ts.serialize(ACCOUNT_NAME_SK_PREFIX),
+        },
+    })
+
+
 def check_invariants(mgr, L):
     """Recompute every derived value from the rows and compare."""
     rows, cursor = [], None
@@ -74,8 +90,10 @@ def check_invariants(mgr, L):
         if cursor is None:
             break
     accounts = {r.account_id: r for r in rows if type(r).__name__ == "Account"}
-    markers = [r for r in rows if type(r).__name__ == "AccountNameMarker"]
     txns = [r for r in rows if type(r).__name__ == "Transaction"]
+    # Dumps leave the name markers out; read them from the table.
+    assert not any(type(r).__name__ == "AccountNameMarker" for r in rows)
+    markers = name_markers(mgr, L)
 
     bal, nlines = Counter(), Counter()
     for t in txns:
@@ -95,6 +113,12 @@ def check_invariants(mgr, L):
             assert t.GSI1PK is None and t.GSI2PK is None
         hist = decode_history(t.history)
         assert [h.version for h in hist] == list(range(1, t.version + 1))
+        # Every entry carries a whole snapshot, and the last one is the row.
+        assert all(h.transaction for h in hist), t.txn_id
+        public = {k: v for k, v in t.public_dict().items() if k != "history"}
+        public["lines"] = [{k: v for k, v in ln.items() if k != "path"}
+                           for ln in public["lines"]]
+        assert hist[-1].transaction == public, t.txn_id
 
     children, open_children = Counter(), Counter()
     for a in accounts.values():
@@ -503,8 +527,9 @@ class TestTxnConcurrency:
         t = txn(mgr, L, ("Assets:Checking", 100), ("Income:Salary", 100))
         stale = mgr._get_txn(L, t.txn_id, consistent=True)
         mgr.delete_transaction(ledger_id=L, txn_id=t.txn_id, creator="a")
+        monkeypatch.setattr("denas_base.util.time.sleep", lambda _: None)
         monkeypatch.setattr(mgr, "_get_txn", lambda *a, **k: stale)
-        with pytest.raises((DDBVersionConflictError,
+        with pytest.raises((DDBTransactionConflictError,
                             DDBTransactionStatusError)):
             mgr.delete_transaction(ledger_id=L, txn_id=t.txn_id, creator="b")
         monkeypatch.undo()
@@ -614,7 +639,13 @@ class TestTxnConcurrency:
         assert {**h[1].transaction,
                 "lines": drop_line_paths(h[1].transaction["lines"])} == \
             e.snapshot()
-        assert h[2].deleted and h[2].transaction is None
+        # The delete's entry is a whole snapshot too, of the tombstone.
+        assert h[2].transaction["status"] == TxnStatus.DELETED
+        assert h[2].transaction["version"] == 3
+        assert {**h[2].transaction,
+                "lines": drop_line_paths(h[2].transaction["lines"])} == \
+            d.snapshot()
+        assert all("path" in ln for ln in h[2].transaction["lines"])
         assert h[2].creator == "del"
         assert d.creator == "rt"  # the Transaction's own creator stays
         assert "history" not in h[1].transaction

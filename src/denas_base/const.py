@@ -57,7 +57,9 @@ RECURRING_JOB_CREATOR = "denas-recurring"
 
 # How many times a write that is fenced on what DENAS itself read (not on a
 # caller's version) re-reads and retries before giving up with
-# DDBVersionConflictError.
+# DDBTransactionConflictError: losing every attempt is contention, so the
+# caller may retry unchanged. A caller's version that doesn't match is
+# DDBVersionConflictError at once.
 STALE_READ_RETRY_ATTEMPTS = 5
 
 # How many passes delete_ledger makes over a partition before giving up

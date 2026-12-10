@@ -86,6 +86,10 @@ class AccountNameMarker(BaseObject):
     resolve by path. Rename and move swap markers in the same DynamoDB
     transaction as the Account write, so a name is never briefly unclaimed or
     claimed twice.
+
+    Markers are an index of the live Accounts, so dumps leave them out and a
+    restore must rebuild them from the live Accounts (see
+    LedgerMixin.dump_ledger).
     """
     KEY_ATTRS: ClassVar[MappingProxyType] = MappingProxyType({
         "PK": "LEDGER#{ledger_id}",

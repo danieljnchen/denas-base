@@ -8,16 +8,19 @@ import pytest
 
 from denas_base.const import MAX_ACCOUNT_DEPTH
 from denas_base.errors import (
+    ConditionFailed,
     DDBAccountMoveError,
     DDBAccountNotEmptyError,
     DDBAccountStatusError,
     DDBArgsError,
+    DDBCorruptedError,
     DDBExistsError,
     DDBMissingError,
     DDBTopLevelAccountError,
+    DDBTransactionConflictError,
     DDBVersionConflictError,
 )
-from denas_base.types import AccountStatus, AccountType
+from denas_base.types import AccountNameMarker, AccountStatus, AccountType
 from denas_base.util import gen_id
 
 
@@ -275,6 +278,35 @@ class TestRename:
                                      name="Chase", creator="tester")
         assert renamed.version == 3
         assert reads[1] is True
+
+    def test_gives_up_if_it_keeps_changing(self, mgr, L, books, monkeypatch,
+                                           account):
+        # Every read is stale, so every fenced write loses. Without a caller
+        # version that is contention: DDBTransactionConflictError, safe to
+        # retry unchanged.
+        monkeypatch.setattr("denas_base.util.time.sleep", lambda _: None)
+        account_id = books.id("Assets:Checking")
+        stale = mgr.get_account_row(L, account_id)
+        mgr.update_account(ledger_id=L, account=account_id, description="x",
+                           creator="tester")
+        real = mgr.get_account_row
+        monkeypatch.setattr(
+            mgr, "get_account_row",
+            lambda ledger_id, aid, *, consistent=False: (
+                stale if aid == account_id
+                else real(ledger_id, aid, consistent=consistent)))
+        with pytest.raises(DDBTransactionConflictError):
+            mgr.update_account(ledger_id=L, account=account_id,
+                               name="Chase", creator="tester")
+        with pytest.raises(DDBTransactionConflictError):
+            mgr.close_account(ledger_id=L, account=account_id)
+        monkeypatch.undo()
+        checking = account(account_id)
+        assert (checking.name, checking.version) == ("Checking", 2)
+        # A caller's version that doesn't match is still a version conflict.
+        with pytest.raises(DDBVersionConflictError):
+            mgr.update_account(ledger_id=L, account=account_id,
+                               name="Chase", creator="tester", version=1)
 
 
 class TestMove:
@@ -544,11 +576,108 @@ class TestDelete:
                                               include_deleted=True)]
 
 
+@pytest.fixture
+def count_transacts(mgr, monkeypatch):
+    """Count transact_write_items calls; retry backoff is skipped."""
+    monkeypatch.setattr("denas_base.util.time.sleep", lambda _: None)
+    real = mgr.dynamodb_client.transact_write_items
+    calls = []
+
+    def _counted(**kwargs):
+        calls.append(kwargs)
+        return real(**kwargs)
+
+    monkeypatch.setattr(mgr.dynamodb_client, "transact_write_items",
+                        _counted)
+    return calls
+
+
+class TestMissingNameMarker:
+    """A marker missing, or naming another Account, is corruption: the write
+    fails at once with DDBCorruptedError instead of retrying until it gives
+    up with DDBTransactionConflictError."""
+
+    def lose_marker(self, mgr, L, ctv, path):
+        acct = mgr.get_account(ledger_id=L, account=path)
+        mgr.dynamodb_client.delete_item(
+            TableName=ctv.table_name,
+            Key={"PK": {"S": f"LEDGER#{L}"},
+                 "SK": {"S": mgr.marker_sk(acct.parent_id, acct.name)}})
+        return acct
+
+    def test_delete(self, mgr, L, ctv, books, account, count_transacts):
+        acct = self.lose_marker(mgr, L, ctv, "Assets:Savings")
+        with pytest.raises(DDBCorruptedError,
+                           match=rf"{acct.account_id}.*'Savings'.*missing"):
+            mgr.delete_account(ledger_id=L, account=acct.account_id)
+        assert len(count_transacts) == 1
+        assert account(acct.account_id).status == AccountStatus.OPEN
+
+    def test_rename(self, mgr, L, ctv, books, account, count_transacts):
+        acct = self.lose_marker(mgr, L, ctv, "Assets:Savings")
+        with pytest.raises(DDBCorruptedError, match="missing"):
+            mgr.update_account(ledger_id=L, account=acct.account_id,
+                               name="Rainy Day", creator="tester")
+        assert len(count_transacts) == 1
+        assert account(acct.account_id).name == "Savings"
+
+    def test_move(self, mgr, L, ctv, books, account, count_transacts):
+        acct = self.lose_marker(mgr, L, ctv, "Expenses:Groceries:Costco")
+        with pytest.raises(DDBCorruptedError, match="missing"):
+            mgr.move_account(ledger_id=L, account=acct.account_id,
+                             new_parent="Expenses", creator="tester")
+        assert len(count_transacts) == 1
+        assert account(acct.account_id).parent_id == acct.parent_id
+
+    def test_marker_naming_another_account(self, mgr, L, ctv, books,
+                                           put_raw, count_transacts):
+        acct = mgr.get_account(ledger_id=L, account="Assets:Savings")
+        other = books.id("Assets:Checking")
+        put_raw(AccountNameMarker(ledger_id=L, parent_id=acct.parent_id,
+                                  name_key="savings", account_id=other,
+                                  creator="tester").serialize())
+        with pytest.raises(DDBCorruptedError,
+                           match=f"names Account {other}"):
+            mgr.delete_account(ledger_id=L, account=acct.account_id)
+        assert len(count_transacts) == 1
+
+    def test_own_marker_failing_is_retried(self, mgr, L, books, account,
+                                           monkeypatch):
+        # A marker that is present and names this Account isn't corruption,
+        # so a failure on it re-reads and tries again.
+        acct = mgr.get_account(ledger_id=L, account="Assets:Savings")
+        marker = AccountNameMarker(ledger_id=L, parent_id=acct.parent_id,
+                                   name_key="savings",
+                                   account_id=acct.account_id,
+                                   creator="tester")
+        real = mgr.transact
+        calls = []
+
+        def _first_fails(items, *, what):
+            calls.append(what)
+            if len(calls) == 1:
+                raise ConditionFailed({1: marker})
+            return real(items, what=what)
+
+        monkeypatch.setattr(mgr, "transact", _first_fails)
+        mgr.delete_account(ledger_id=L, account=acct.account_id)
+        assert len(calls) == 2
+        assert account(acct.account_id).status == AccountStatus.DELETED
+
+    def test_normal_paths_write_once(self, mgr, L, books, account,
+                                     count_transacts):
+        mgr.update_account(ledger_id=L, account="Assets:Savings",
+                           name="Rainy Day", creator="tester")
+        mgr.move_account(ledger_id=L, account="Expenses:Groceries:Costco",
+                         new_parent="Expenses", creator="tester")
+        mgr.delete_account(ledger_id=L, account="Assets:Rainy Day")
+        assert len(count_transacts) == 3
+        assert account("Expenses:Costco").parent_id == books.id("Expenses")
+
+
 class TestParentWritesNeverUpsert:
     def test_counter_update_on_missing_parent_fails(self, mgr, L, books,
                                                     get_raw):
-        from denas_base.errors import ConditionFailed
-
         ghost = gen_id()
         entry = mgr._counter_entry(L, ghost, children=1)
         with pytest.raises(ConditionFailed):
